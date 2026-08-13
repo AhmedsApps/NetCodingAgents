@@ -55,8 +55,11 @@ public class WorkspaceTools
     // The worker forwards these to the server so they can be shown inline in the chat.
     public event Action<string, string>? OnImageSaved;
 
-    public WorkspaceTools(string? workspaceDir = null)
+    private readonly int _commandIdleTimeoutMinutes;
+
+    public WorkspaceTools(string? workspaceDir = null, int commandIdleTimeoutMinutes = 5)
     {
+        _commandIdleTimeoutMinutes = commandIdleTimeoutMinutes;
         if (string.IsNullOrEmpty(workspaceDir))
         {
             // Traverse up to find the root folder containing CodingAgents.slnx
@@ -238,34 +241,56 @@ public class WorkspaceTools
                 return err;
             }
 
-            // Read both pipes concurrently; reading one to completion before the other
-            // can deadlock if the child fills the second pipe's buffer while we block.
-            var outputTask = process.StandardOutput.ReadToEndAsync();
-            var errorTask = process.StandardError.ReadToEndAsync();
+            // Read incrementally to detect idle time
+            var outputBuilder = new StringBuilder();
+            var errorBuilder = new StringBuilder();
+            object lockObj = new object();
+            DateTime lastOutput = DateTime.UtcNow;
 
-            bool exited = process.WaitForExit(timeoutSeconds * 1000);
-            if (!exited)
+            process.OutputDataReceived += (s, e) => { if (e.Data != null) { lock (lockObj) { outputBuilder.AppendLine(e.Data); lastOutput = DateTime.UtcNow; } } };
+            process.ErrorDataReceived += (s, e) => { if (e.Data != null) { lock (lockObj) { errorBuilder.AppendLine(e.Data); lastOutput = DateTime.UtcNow; } } };
+
+            process.BeginOutputReadLine();
+            process.BeginErrorReadLine();
+
+            while (!process.WaitForExit(500))
             {
-                try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
-                string timeoutErr = $"Error: Command timed out after {timeoutSeconds} seconds and was terminated. Avoid long-running or interactive commands.";
-                OnProgress?.Invoke("Error", timeoutErr);
-                return timeoutErr;
+                if (DateTime.UtcNow - lastOutput > TimeSpan.FromMinutes(_commandIdleTimeoutMinutes))
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+                    string timeoutErr = $"Error: Command killed because it produced no output for {_commandIdleTimeoutMinutes} minutes. It might be hanging or waiting for user input.\nOutput so far:\n{outputBuilder}";
+                    OnProgress?.Invoke("Error", timeoutErr);
+                    return timeoutErr;
+                }
+                
+                if ((DateTime.UtcNow - process.StartTime).TotalSeconds > timeoutSeconds)
+                {
+                    try { process.Kill(entireProcessTree: true); } catch { /* best effort */ }
+                    string timeoutErr = $"Error: Command timed out after {timeoutSeconds} seconds and was terminated. Avoid long-running or interactive commands.\nOutput so far:\n{outputBuilder}";
+                    OnProgress?.Invoke("Error", timeoutErr);
+                    return timeoutErr;
+                }
             }
 
-            string output = outputTask.GetAwaiter().GetResult();
-            string error = errorTask.GetAwaiter().GetResult();
+            string stdOut;
+            string stdErr;
+            lock (lockObj)
+            {
+                stdOut = outputBuilder.ToString();
+                stdErr = errorBuilder.ToString();
+            }
 
             var sb = new StringBuilder();
             sb.AppendLine($"(Exit code: {process.ExitCode})");
-            if (!string.IsNullOrWhiteSpace(output))
+            if (!string.IsNullOrWhiteSpace(stdOut))
             {
                 sb.AppendLine("=== Output ===");
-                sb.AppendLine(output);
+                sb.AppendLine(stdOut);
             }
-            if (!string.IsNullOrWhiteSpace(error))
+            if (!string.IsNullOrWhiteSpace(stdErr))
             {
                 sb.AppendLine("=== Error ===");
-                sb.AppendLine(error);
+                sb.AppendLine(stdErr);
             }
             string result = Truncate(sb.ToString(), MaxCommandOutputChars);
             OnProgress?.Invoke("CommandOutput", result);

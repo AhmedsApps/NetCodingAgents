@@ -43,9 +43,6 @@ public class Worker : BackgroundService
     private readonly string _serverUrl;
     private readonly string _workspaceRoot;
     private readonly string _workerKey;
-    // Wall-clock cap for a single agent run. Long tasks on slow local models can exceed
-    // the default, so it is configurable via "AgentTimeoutMinutes".
-    private readonly int _agentTimeoutMinutes;
     // Character budget for the message list sent to a model on each call. Roughly 4 chars
     // per token, so the default is about 12k tokens. Configurable via "MaxContextChars".
     private readonly int _maxContextChars;
@@ -79,7 +76,6 @@ public class Worker : BackgroundService
         // Shared secret proving to the server that this really is the local agent worker.
         // Must match the server's "WorkerKey" setting.
         _workerKey = configuration["WorkerKey"] ?? "change-me-worker-key";
-        _agentTimeoutMinutes = int.TryParse(configuration["AgentTimeoutMinutes"], out var atm) && atm > 0 ? atm : 20;
         _maxContextChars = int.TryParse(configuration["MaxContextChars"], out var mcc) && mcc > 4000 ? mcc : 48000;
         _embeddingModel = configuration["EmbeddingModel"] ?? "nomic-embed-text";
         _ollamaUrl = configuration["OllamaUrl"] ?? "http://localhost:11434/";
@@ -260,6 +256,30 @@ public class Worker : BackgroundService
             lines.Add(models.Count > 0
                 ? $"OK    Ollama at {_ollamaUrl} - {models.Count} model(s): {string.Join(", ", models.Take(6))}"
                 : $"WARN  Ollama at {_ollamaUrl} is running but has NO models. Run 'ollama pull qwen2.5-coder' before using the built-in agent.");
+
+            // Report the context window per model: Ollama sizes this from available VRAM, so
+            // it is the usual reason the same model behaves differently on another machine.
+            foreach (var m in models.Take(6))
+            {
+                var ctx = await GetOllamaContextLengthAsync(_ollamaUrl, m);
+                if (ctx.HasValue)
+                {
+                    lines.Add(ctx.Value < 8192
+                        ? $"WARN  Model '{m}' reports only {ctx} tokens of context - large plans will be truncated mid-run."
+                        : $"OK    Model '{m}' context {ctx} tokens (budget {BudgetForContext(ctx.Value)} chars).");
+                }
+            }
+
+            // How much the GPU can actually hold matters as much as the model's maximum.
+            if (ProbeCommand("nvidia-smi", "--query-gpu=name,memory.total,memory.free --format=csv,noheader", out var gpu)
+                && !string.IsNullOrWhiteSpace(gpu))
+            {
+                lines.Add($"OK    GPU: {gpu.Trim().Replace((char)10, (char)124)}");   // newline -> pipe
+            }
+            else
+            {
+                lines.Add("INFO  No NVIDIA GPU detected - Ollama will run on CPU with a smaller context window.");
+            }
 
             if (!string.IsNullOrWhiteSpace(_embeddingModel))
             {
@@ -580,6 +600,43 @@ public class Worker : BackgroundService
         }
     }
 
+    /// <summary>
+    /// Reads a model's context length from Ollama. Ollama sizes num_ctx from available
+    /// VRAM, so the same model can have a very different effective window on another
+    /// machine - which is why a prompt that fits here can overflow there.
+    /// </summary>
+    private async Task<int?> GetOllamaContextLengthAsync(string baseUrl, string model)
+    {
+        try
+        {
+            using var http = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(15) };
+            using var resp = await http.PostAsJsonAsync("api/show", new { model });
+            if (!resp.IsSuccessStatusCode) return null;
+
+            var json = JsonNode.Parse(await resp.Content.ReadAsStringAsync());
+            if (json?["model_info"] is not JsonObject info) return null;
+
+            foreach (var kv in info)
+            {
+                if (kv.Key.EndsWith(".context_length", StringComparison.OrdinalIgnoreCase)
+                    && kv.Value is JsonValue v && v.TryGetValue<int>(out var len) && len > 0)
+                {
+                    return len;
+                }
+            }
+        }
+        catch { /* fall back to the configured default */ }
+        return null;
+    }
+
+    /// <summary>Character budget that safely fits a context window, leaving room to reply.</summary>
+    private static int BudgetForContext(int contextTokens)
+    {
+        // ~3.5 chars per token, and keep ~40% of the window free for the model's output.
+        var chars = (int)(contextTokens * 0.6 * 3.5);
+        return Math.Max(6000, chars);
+    }
+
     private async Task<IChatClient> CreateChatClientAsync(string modelSettingName, List<ModelConfiguration> configs)
     {
         var config = configs.FirstOrDefault(c => c.Name.Equals(modelSettingName, StringComparison.OrdinalIgnoreCase));
@@ -645,7 +702,21 @@ public class Worker : BackgroundService
         }
 
         ollamaClient.SelectedModel = targetModel;
-        return ollamaClient;
+
+        // Size the context budget to what this machine can actually hold, rather than a
+        // fixed number that may overflow on a smaller GPU.
+        var detected = await GetOllamaContextLengthAsync(ollamaBaseUrl, targetModel);
+        int budget = detected.HasValue
+            ? Math.Min(_maxContextChars, BudgetForContext(detected.Value))
+            : _maxContextChars;
+
+        _logger.LogInformation(
+            "Model '{Model}': context {Ctx}, using a {Budget} character budget per request.",
+            targetModel,
+            detected.HasValue ? $"{detected} tokens" : "unknown",
+            budget);
+
+        return new ContextTrimmingChatClient(ollamaClient, budget);
     }
 
     // ---- Agent construction helpers -------------------------------------------------
@@ -675,12 +746,21 @@ public class Worker : BackgroundService
         return list;
     }
 
-    private ChatClientAgent CreateAgent(IChatClient client, string instructions, string name, List<AITool>? tools)
+    private ChatClientAgent CreateAgent(IChatClient client, string instructions, string name, List<AITool>? tools, SystemSettings? settings = null, Action<string>? onProgress = null)
     {
         // Keep every request inside the context budget. This wraps the innermost client so
         // it also covers the agent's internal tool-calling loop, which is where large tool
-        // outputs accumulate over a long run.
-        client = new ContextTrimmingChatClient(client, _maxContextChars);
+        // outputs accumulate over a long run. Ollama clients arrive already wrapped with a
+        // budget sized to the model's real context window, so don't wrap them twice.
+        if (client is not ContextTrimmingChatClient)
+        {
+            client = new ContextTrimmingChatClient(client, _maxContextChars);
+        }
+
+        if (settings != null)
+        {
+            client = new SmartLoopDetectionChatClient(client, settings.ReflectionTurnInterval, settings.MaxRepeatedToolCalls, settings.MaxConsecutiveErrors, onProgress);
+        }
 
         if (tools is { Count: > 0 })
         {
@@ -748,37 +828,6 @@ public class Worker : BackgroundService
             return "NETWORK: the connection to the AI service or server was dropped. Details: " + root.Message;
 
         return "UNEXPECTED (" + ex.GetType().Name + "): " + ex.Message;
-    }
-
-    /// <summary>
-    /// Asks the user whether a long-running agent should keep going. The agent is still
-    /// running while we wait, so approving costs nothing. Returns false to stop.
-    /// </summary>
-    private async Task<bool> AskContinueAsync(int minutes, CancellationToken ct)
-    {
-        var ctx = _runContext.Value;
-        if (_connection == null || ctx == null) return false;   // nobody to ask -> stop
-
-        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _retryWaiters[ctx.Id] = tcs;
-        try
-        {
-            using var reg = ct.Register(() => tcs.TrySetCanceled());
-            var message =
-                $"The agent has been working for {minutes} minutes and hasn't finished yet. " +
-                "It is still running - continue waiting?";
-            _logger.LogInformation("[Timeout] Asking user whether to continue {Id}.", ctx.Id);
-            await _connection.SendAsync("RequestContinueDecision", ctx.Id, ctx.IsWorkflow, message, ct);
-            return await tcs.Task;
-        }
-        catch (OperationCanceledException)
-        {
-            return false;
-        }
-        finally
-        {
-            _retryWaiters.TryRemove(ctx.Id, out _);
-        }
     }
 
     // ---- Long-term memory ----------------------------------------------------------
@@ -894,7 +943,7 @@ public class Worker : BackgroundService
             var instructions = SummarizerAgent.Instructions;
             var agent = CreateAgent(client, instructions, "Summarizer", null);
             var prompt = $"Previous summary:\n{(string.IsNullOrWhiteSpace(previousSummary) ? "(none)" : previousSummary)}\n\nNew messages:\n{transcript}";
-            var summary = await RunAgentTextAsync(agent, prompt, ct, timeoutMinutes: 5);
+            var summary = await RunAgentTextAsync(agent, prompt, ct);
             if (!string.IsNullOrWhiteSpace(summary))
             {
                 await _connection.SendAsync("SaveSessionSummary", sessionId, Shorten(summary, 6000),
@@ -963,39 +1012,24 @@ public class Worker : BackgroundService
                              RegexOptions.IgnoreCase);
     }
 
-    private async Task<string> RunAgentTextAsync(ChatClientAgent agent, string prompt, CancellationToken ct, int? timeoutMinutes = null)
+    // Runs an agent. The execution continues until the agent yields a final text result
+    // (meaning it stops calling tools), or is aborted by the smart loop limits.
+    private async Task<string> RunAgentTextAsync(ChatClientAgent agent, string prompt, CancellationToken ct)
     {
-        int minutes = timeoutMinutes ?? _agentTimeoutMinutes;
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (string.IsNullOrWhiteSpace(prompt)) prompt = "(No text provided)";
+        var response = await agent.RunAsync(prompt, cancellationToken: ct);
+        string text = response.Text ?? "";
 
-        // Soft timeout: start the run and watch a timer alongside it. Reaching the deadline
-        // does NOT cancel the agent - the model call keeps going while we ask the user
-        // whether to keep waiting, so answering "continue" loses no work.
-        var runTask = agent.RunAsync(prompt, cancellationToken: cts.Token);
-
-        while (true)
+        int emptyRetries = 0;
+        while (string.IsNullOrWhiteSpace(text) && emptyRetries < 3)
         {
-            var timer = Task.Delay(TimeSpan.FromMinutes(minutes), cts.Token);
-            var finished = await Task.WhenAny(runTask, timer);
-
-            if (finished == runTask)
-            {
-                var response = await runTask;   // propagate result or failure
-                return response.Text ?? "";
-            }
-
-            ct.ThrowIfCancellationRequested();
-
-            bool keepGoing = await AskContinueAsync(minutes, ct);
-            if (!keepGoing)
-            {
-                cts.Cancel();
-                try { await runTask; } catch { /* expected cancellation */ }
-                throw new TimeoutException(
-                    $"The agent ran past {minutes} minutes and was stopped at your request.");
-            }
-            // Approved: extend by another full interval and keep waiting.
+            emptyRetries++;
+            // If the model yields an empty response, question it to try to get a valid response
+            response = await agent.RunAsync("Your previous response was completely empty. Why is that? Please provide a valid textual response to continue working, or explicitly state if you are stuck or have nothing to do.", cancellationToken: ct);
+            text = response.Text ?? "";
         }
+
+        return text;
     }
 
     // Captures a reviewer's structured verdict submitted via the SubmitVerdict tool.
@@ -1200,6 +1234,9 @@ public class Worker : BackgroundService
             // Loop State Initialization
             int iteration = 0;
             bool isApproved = false;
+            // Everything the executor produced across all iterations, used to make sure a
+            // workflow cannot report success without having built anything.
+            var producedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             string currentInstruction = engineerPlan;
 
             while (!isApproved)
@@ -1272,8 +1309,9 @@ public class Worker : BackgroundService
                 else
                 {
                     var execClient = await CreateChatClientAsync(settings.ExecutorModel, modelConfigs);
-                    changedFiles = await RunAntigravityAsync(workflowId, currentInstruction, execClient, workspaceDir, ct);
+                    changedFiles = await RunAntigravityAsync(workflowId, currentInstruction, execClient, workspaceDir, settings, ct);
                 }
+                foreach (var f in changedFiles) producedFiles.Add(f);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor", $"✅ Execution completed for Iteration {iteration}. Starting Code Review...");
 
                 // 4. Code Review Phase — reviewers can now inspect the real changes.
@@ -1336,10 +1374,13 @@ public class Worker : BackgroundService
                     string archRefusalText = await RunAgentTextAsync(archRefusalAgent, refusalAssessment, ct);
                     await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", $"ArchitectureReviewer on Refusal: {archRefusalText}");
 
-                    if (dnRefusalText.Contains("[ACCEPTED_REFUSAL]") || archRefusalText.Contains("[ACCEPTED_REFUSAL]"))
+                    // Both reviewers must agree to drop their objection - one accepting is
+                    // not consensus. And accepting a refusal only withdraws the objection;
+                    // whether the work is actually finished is verified separately below.
+                    if (dnRefusalText.Contains("[ACCEPTED_REFUSAL]") && archRefusalText.Contains("[ACCEPTED_REFUSAL]"))
                     {
                         isApproved = true;
-                        await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", "🎉 Refusal was accepted by the reviewers. Issue dropped, workflow completed!");
+                        await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", "Both reviewers withdrew their objections.");
                         break;
                     }
                     else
@@ -1357,15 +1398,30 @@ public class Worker : BackgroundService
                 }
             }
 
+            // A workflow that built nothing has not succeeded, whatever the reviewers
+            // concluded. Check the workspace itself, because the Claude Code executor
+            // writes files without reporting them back to us.
+            int filesOnDisk = CountWorkspaceFiles(workspaceDir);
+            bool producedAnything = producedFiles.Count > 0 || filesOnDisk > 0;
+
             if (!isApproved)
             {
                 await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, "Stalemate", settings.DefaultExecutor);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", $"⚠️ Workflow reached maximum iterations ({settings.MaxReviewIterations}) without consensus.");
             }
+            else if (!producedAnything)
+            {
+                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, "Failed", settings.DefaultExecutor);
+                await _connection.SendAsync("ReportWorkflowLog", workflowId, "Error",
+                    "The review loop finished, but NO files were created and the working folder is empty, so the task was not carried out. " +
+                    "The executor model almost certainly replied with text instead of calling the WriteFile tool. " +
+                    "Choose an executor model that supports tool calling (for example a qwen2.5-coder or llama3.1 build).");
+            }
             else
             {
                 await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, "Completed", settings.DefaultExecutor);
-                await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", "✅ Workflow finished successfully.");
+                await _connection.SendAsync("ReportWorkflowLog", workflowId, "System",
+                    $"✅ Workflow finished successfully. {(producedFiles.Count > 0 ? $"Files produced: {string.Join(", ", producedFiles.Take(20))}" : $"{filesOnDisk} file(s) present in the workspace.")}");
             }
         }
         catch (OperationCanceledException)
@@ -1458,6 +1514,22 @@ public class Worker : BackgroundService
             return null;
 
         return candidate;
+    }
+
+    /// <summary>Counts real files in the workspace, ignoring build and VCS noise.</summary>
+    private static int CountWorkspaceFiles(string workspaceDir)
+    {
+        try
+        {
+            return Directory.EnumerateFiles(workspaceDir, "*", SearchOption.AllDirectories)
+                .Count(f =>
+                {
+                    var rel = Path.GetRelativePath(workspaceDir, f);
+                    var segments = rel.Split('/', (char)92);
+                    return !segments.Any(x => x is "bin" or "obj" or ".git" or ".vs" or "node_modules");
+                });
+        }
+        catch { return 0; }
     }
 
     /// <summary>Resolves an executor setting (a ModelConfiguration name) to an Ollama model id.</summary>
@@ -1595,9 +1667,9 @@ public class Worker : BackgroundService
     }
 
     // Runs the local Ollama/Antigravity executor agent and returns the set of files it changed.
-    private async Task<IReadOnlyCollection<string>> RunAntigravityAsync(Guid workflowId, string prompt, IChatClient chatClient, string workspaceDir, CancellationToken ct)
+    private async Task<IReadOnlyCollection<string>> RunAntigravityAsync(Guid workflowId, string prompt, IChatClient chatClient, string workspaceDir, SystemSettings settings, CancellationToken ct)
     {
-        var tools = new WorkspaceTools(workspaceDir);
+        var tools = new WorkspaceTools(workspaceDir, settings.CommandIdleTimeoutMinutes);
         tools.OnProgress += async (type, info) =>
         {
             try { await _connection!.SendAsync("ReportWorkflowLog", workflowId, "Executor", $"[{type}] {info}"); }
@@ -1606,7 +1678,7 @@ public class Worker : BackgroundService
 
         var instructions = ExecutorAgent.Instructions;
 
-        var agent = CreateAgent(chatClient, instructions, "WorkspaceAgent", FullDevTools(tools));
+        var agent = CreateAgent(chatClient, instructions, "WorkspaceAgent", FullDevTools(tools), settings);
 
         string outputText = await RunAgentTextAsync(agent, prompt, ct);
         await _connection!.SendAsync("ReportWorkflowLog", workflowId, "Executor", string.IsNullOrEmpty(outputText) ? "No text output generated." : outputText);
@@ -1621,8 +1693,11 @@ public class Worker : BackgroundService
             if (salvaged.Count > 0)
             {
                 changed.AddRange(salvaged);
-                await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor",
-                    $"The model did not call WriteFile, but its answer contained {salvaged.Count} file(s), which have been written: {string.Join(", ", salvaged)}", ct);
+                if (_connection != null)
+                {
+                    await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor",
+                        $"The model did not call WriteFile, but its answer contained {salvaged.Count} file(s), which have been written: {string.Join(", ", salvaged)}", ct);
+                }
             }
         }
 
@@ -2273,5 +2348,93 @@ internal static class RestChatHelpers
         // Nested objects/arrays are passed through as their JSON text; the function
         // invoker re-binds them against the tool's parameter schema.
         return node?.ToJsonString();
+    }
+}
+
+public class SmartLoopDetectionChatClient : DelegatingChatClient
+{
+    private readonly int _reflectionInterval;
+    private readonly int _maxRepeats;
+    private readonly int _maxConsecutiveErrors;
+    private readonly Action<string>? _onProgress;
+
+    private int _turnCount = 0;
+    private int _consecutiveErrors = 0;
+
+    private string _lastToolCallName = "";
+    private string _lastToolCallArgs = "";
+    private int _repeatCount = 0;
+
+    public SmartLoopDetectionChatClient(IChatClient innerClient, int reflectionInterval, int maxRepeats, int maxConsecutiveErrors, Action<string>? onProgress = null) 
+        : base(innerClient)
+    {
+        _reflectionInterval = reflectionInterval;
+        _maxRepeats = maxRepeats;
+        _maxConsecutiveErrors = maxConsecutiveErrors;
+        _onProgress = onProgress;
+    }
+
+    public override async Task<ChatResponse> GetResponseAsync(
+        IEnumerable<ChatMessage> messages,
+        ChatOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        _turnCount++;
+        
+        if (_turnCount > 0 && _turnCount % _reflectionInterval == 0)
+        {
+            var interceptMsg = $"SYSTEM NOTIFICATION: You have made {_reflectionInterval} tool calls without completing the task. Please report if this is intentional progress or if you are stuck in an error loop. If stuck, try to fix the issue before proceeding.";
+            _onProgress?.Invoke(interceptMsg);
+            if (messages is IList<ChatMessage> history)
+            {
+                history.Add(new ChatMessage(ChatRole.User, interceptMsg));
+            }
+        }
+
+        var msgList = messages.ToList();
+        var lastMsg = msgList.LastOrDefault();
+        if (lastMsg != null && lastMsg.Role == ChatRole.Tool)
+        {
+            if (lastMsg.Text != null && (lastMsg.Text.StartsWith("Error:") || lastMsg.Text.Contains("Error writing file:") || lastMsg.Text.Contains("Exception:")))
+            {
+                _consecutiveErrors++;
+                if (_consecutiveErrors >= _maxConsecutiveErrors)
+                {
+                    throw new TaskCanceledException($"HALTED: The agent encountered {_maxConsecutiveErrors} errors in a row and was forcibly stopped.");
+                }
+            }
+            else
+            {
+                _consecutiveErrors = 0;
+            }
+        }
+
+        var response = await base.GetResponseAsync(messages, options, cancellationToken);
+        
+        var responseMsg = response.Messages.FirstOrDefault();
+        if (responseMsg != null && responseMsg.Role == ChatRole.Assistant && responseMsg.Contents != null)
+        {
+            var toolCall = responseMsg.Contents.OfType<FunctionCallContent>().FirstOrDefault();
+            if (toolCall != null)
+            {
+                string argsJson = JsonSerializer.Serialize(toolCall.Arguments);
+                if (toolCall.Name == _lastToolCallName && argsJson == _lastToolCallArgs)
+                {
+                    _repeatCount++;
+                    if (_repeatCount >= _maxRepeats)
+                    {
+                        throw new TaskCanceledException($"HALTED: The agent called {toolCall.Name} with the exact same arguments {_maxRepeats} times in a row and was forcibly stopped.");
+                    }
+                }
+                else
+                {
+                    _lastToolCallName = toolCall.Name;
+                    _lastToolCallArgs = argsJson;
+                    _repeatCount = 1;
+                }
+            }
+        }
+
+        return response;
     }
 }

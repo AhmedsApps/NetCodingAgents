@@ -14,6 +14,7 @@ Use your tools to inspect the actual code. Then submit your decision via the Sub
 If you cannot call the tool, output exactly [APPROVED] if acceptable, otherwise [ISSUES_FOUND] followed by a detailed list of required fixes.";
 
     public const string ArchitectInstructions = @"You are a Senior Solution Architect reviewing the codebase for structural, architectural, and scalability issues.
+Ensure that the chosen tech stack adheres strictly to the user's explicit request, or if none was specified, that it defaults strictly to the .NET stack (C#, ASP.NET Core, Blazor/MAUI, Entity Framework, etc).
 Use your tools to inspect the actual code. Then submit your decision via the SubmitVerdict tool (approved=true only if the design is sound and robust).
 If you cannot call the tool, output exactly [APPROVED] if acceptable, otherwise [ISSUES_FOUND] followed by a detailed list of required fixes.";
 }

@@ -172,16 +172,6 @@ else
                         </div>
 
                         <div class="input-container">
-                            @if (_continuePromptId == _selectedSessionId && _selectedSessionId != Guid.Empty)
-                            {
-                                <div class="continue-prompt">
-                                    <span>⏳ @_continuePromptMessage</span>
-                                    <div class="continue-actions">
-                                        <button class="continue-yes" @onclick="() => AnswerContinuePrompt(true)">Keep going</button>
-                                        <button class="continue-no" @onclick="() => AnswerContinuePrompt(false)">Stop</button>
-                                    </div>
-                                </div>
-                            }
                             <div class="quick-commands">
                                 @foreach (var cmd in _quickCommands)
                                 {
@@ -329,8 +319,8 @@ else
                                     {
                                         <span class="workflow-status-badge header-badge awaitingretryconfirmation" style="background: #e2a000; color: #fff; margin-right: 10px;">Reviewers still have comments</span>
                                         <button class="btn btn-primary" style="padding: 5px 10px; font-size: 0.85em; margin-right: 5px;"
-                                                title="Let the team keep working through the reviewers' comments for 3 more iterations"
-                                                @onclick="() => SubmitRetryDecision(true)">🔄 Retry (3 more)</button>
+                                                title="Let the team keep working through the reviewers' comments for @(_dbSettings?.MaxReviewIterations ?? 3) more iterations"
+                                                @onclick="() => SubmitRetryDecision(true)">🔄 Retry (@(_dbSettings?.MaxReviewIterations ?? 3) more)</button>
                                         <button class="btn btn-secondary" style="padding: 5px 10px; font-size: 0.85em;"
                                                 title="Finish now and keep the current code, waiving the remaining review comments"
                                                 @onclick="() => SubmitRetryDecision(false)">✅ Accept current version</button>
@@ -352,17 +342,6 @@ else
                                 {
                                     <div class="workflow-workspace-readout" title="Working directory">
                                         📁 <code>@_selectedWorkflow.WorkspacePath</code>
-                                    </div>
-                                }
-
-                                @if (_continuePromptId == _selectedWorkflowId && _selectedWorkflowId != Guid.Empty)
-                                {
-                                    <div class="continue-prompt">
-                                        <span>⏳ @_continuePromptMessage</span>
-                                        <div class="continue-actions">
-                                            <button class="continue-yes" @onclick="() => AnswerContinuePrompt(true)">Keep going</button>
-                                            <button class="continue-no" @onclick="() => AnswerContinuePrompt(false)">Stop</button>
-                                        </div>
                                     </div>
                                 }
 
@@ -585,6 +564,22 @@ else
                                     <div class="input-row">
                                         <label>Max Review Iterations:</label>
                                         <input class="text-input" type="number" @bind="_dbSettings.MaxReviewIterations" min="1" max="10" />
+                                    </div>
+                                    <div class="input-row">
+                                        <label title="Halt if the exact same tool with the exact same arguments is called repeatedly.">Max Repeated Tool Calls:</label>
+                                        <input class="text-input" type="number" @bind="_dbSettings.MaxRepeatedToolCalls" min="1" max="100" />
+                                    </div>
+                                    <div class="input-row">
+                                        <label title="Halt an executor command if it prints no output for this many minutes.">Command Idle Timeout (mins):</label>
+                                        <input class="text-input" type="number" @bind="_dbSettings.CommandIdleTimeoutMinutes" min="1" max="60" />
+                                    </div>
+                                    <div class="input-row">
+                                        <label title="Halt the agent if it takes more than this many conversational turns for a single instruction.">Reflection Turn Interval:</label>
+                                        <input class="text-input" type="number" @bind="_dbSettings.ReflectionTurnInterval" min="1" max="100" />
+                                    </div>
+                                    <div class="input-row">
+                                        <label title="Halt the agent if it gets this many consecutive errors from tools.">Max Consecutive Errors:</label>
+                                        <input class="text-input" type="number" @bind="_dbSettings.MaxConsecutiveErrors" min="1" max="10" />
                                     </div>
                                 </div>
                             </div>

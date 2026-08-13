@@ -22,6 +22,27 @@ namespace CodingAgents.Server.Migrations
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
 
+            modelBuilder.Entity("CodingAgents.Shared.AppCredential", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("PasswordHash")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("PasswordSalt")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("AppCredentials");
+                });
+
             modelBuilder.Entity("CodingAgents.Shared.ConversationSession", b =>
                 {
                     b.Property<Guid>("Id")
@@ -31,6 +52,13 @@ namespace CodingAgents.Server.Migrations
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("datetime2");
 
+                    b.Property<DateTime?>("SummarizedThroughUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Summary")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
                     b.Property<string>("Title")
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");
@@ -38,6 +66,67 @@ namespace CodingAgents.Server.Migrations
                     b.HasKey("Id");
 
                     b.ToTable("Sessions");
+                });
+
+            modelBuilder.Entity("CodingAgents.Shared.MemoryFact", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Content")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Scope")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("Topic")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("MemoryFacts");
+                });
+
+            modelBuilder.Entity("CodingAgents.Shared.MessageEmbedding", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Content")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("MessageId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<Guid>("SessionId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<string>("Vector")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("MessageEmbeddings");
                 });
 
             modelBuilder.Entity("CodingAgents.Shared.ModelConfiguration", b =>
@@ -122,6 +211,13 @@ namespace CodingAgents.Server.Migrations
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");
 
+                    b.Property<string>("ChatModel")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<int>("CommandIdleTimeoutMinutes")
+                        .HasColumnType("int");
+
                     b.Property<string>("DefaultExecutor")
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");
@@ -143,6 +239,15 @@ namespace CodingAgents.Server.Migrations
                     b.Property<string>("ExecutorModel")
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");
+
+                    b.Property<int>("MaxAgentTurns")
+                        .HasColumnType("int");
+
+                    b.Property<int>("MaxConsecutiveErrors")
+                        .HasColumnType("int");
+
+                    b.Property<int>("MaxRepeatedToolCalls")
+                        .HasColumnType("int");
 
                     b.Property<int>("MaxReviewIterations")
                         .HasColumnType("int");
@@ -189,6 +294,10 @@ namespace CodingAgents.Server.Migrations
                         .HasColumnType("nvarchar(max)");
 
                     b.Property<string>("TargetTool")
+                        .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<string>("WorkspacePath")
                         .IsRequired()
                         .HasColumnType("nvarchar(max)");
 

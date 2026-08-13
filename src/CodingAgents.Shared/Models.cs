@@ -104,6 +104,12 @@ public class SystemSettings
     // Iterative Review Loop Settings
     public int MaxReviewIterations { get; set; } = 3;
 
+    // Smart Loop Detection Settings
+    public int MaxRepeatedToolCalls { get; set; } = 5;
+    public int CommandIdleTimeoutMinutes { get; set; } = 5;
+    public int ReflectionTurnInterval { get; set; } = 20;
+    public int MaxConsecutiveErrors { get; set; } = 4;
+
     // Agent Model Routing
     public string AnalystModel { get; set; } = "Ollama:llama3.2:latest";
     public string EngineerModel { get; set; } = "Ollama:llama3.2:latest";

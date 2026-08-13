@@ -28,6 +28,7 @@ You work ONLY from the user's written requirements. Translate them into TECHNICA
 1. Scope - what is in and out of scope
 2. Functional requirements - the behaviour and content required
 3. Non-functional requirements - performance, accessibility, responsiveness, browser support
+4. Technology Stack Constraint - explicitly specify the technology stack requested by the user, or strictly state .NET stack (C#, ASP.NET Core, Blazor/MAUI, Entity Framework, etc) if none was requested.
 4. Data and entities - the information involved and its attributes
 5. Screens or endpoints - each area of the product and its purpose
 6. Constraints and assumptions
