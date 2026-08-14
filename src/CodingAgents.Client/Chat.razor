@@ -566,6 +566,10 @@ else
                                         <input class="text-input" type="number" @bind="_dbSettings.MaxReviewIterations" min="1" max="10" />
                                     </div>
                                     <div class="input-row">
+                                        <label title="The maximum number of tokens to keep in the context window before older messages are trimmed.">Max Context Tokens:</label>
+                                        <input class="text-input" type="number" @bind="_dbSettings.MaxContextTokens" min="4000" max="128000" step="1000" />
+                                    </div>
+                                    <div class="input-row">
                                         <label title="Halt if the exact same tool with the exact same arguments is called repeatedly.">Max Repeated Tool Calls:</label>
                                         <input class="text-input" type="number" @bind="_dbSettings.MaxRepeatedToolCalls" min="1" max="100" />
                                     </div>

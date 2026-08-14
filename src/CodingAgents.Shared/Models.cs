@@ -103,6 +103,9 @@ public class SystemSettings
     
     // Iterative Review Loop Settings
     public int MaxReviewIterations { get; set; } = 3;
+    
+    // Context Window
+    public int MaxContextTokens { get; set; } = 32000;
 
     // Smart Loop Detection Settings
     public int MaxRepeatedToolCalls { get; set; } = 5;

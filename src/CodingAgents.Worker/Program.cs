@@ -430,7 +430,7 @@ public class Worker : BackgroundService
         {
             var settings = await _connection.InvokeAsync<SystemSettings>("GetSettings", ct);
             var modelConfigs = await _connection.InvokeAsync<List<ModelConfiguration>>("GetModelConfigurations", ct);
-            IChatClient chatClient = await CreateChatClientAsync(settings.ChatModel, modelConfigs);
+            IChatClient chatClient = await CreateChatClientAsync(settings.ChatModel, modelConfigs, settings);
 
             var workspaceDir = GetTaskWorkspace("session", sessionId);
             var tools = new WorkspaceTools(workspaceDir);
@@ -637,7 +637,7 @@ public class Worker : BackgroundService
         return Math.Max(6000, chars);
     }
 
-    private async Task<IChatClient> CreateChatClientAsync(string modelSettingName, List<ModelConfiguration> configs)
+    private async Task<IChatClient> CreateChatClientAsync(string modelSettingName, List<ModelConfiguration> configs, SystemSettings settings)
     {
         var config = configs.FirstOrDefault(c => c.Name.Equals(modelSettingName, StringComparison.OrdinalIgnoreCase));
 
@@ -705,10 +705,11 @@ public class Worker : BackgroundService
 
         // Size the context budget to what this machine can actually hold, rather than a
         // fixed number that may overflow on a smaller GPU.
+        int userMaxChars = settings.MaxContextTokens * 4;
         var detected = await GetOllamaContextLengthAsync(ollamaBaseUrl, targetModel);
         int budget = detected.HasValue
-            ? Math.Min(_maxContextChars, BudgetForContext(detected.Value))
-            : _maxContextChars;
+            ? Math.Min(userMaxChars, BudgetForContext(detected.Value))
+            : userMaxChars;
 
         _logger.LogInformation(
             "Model '{Model}': context {Ctx}, using a {Budget} character budget per request.",
@@ -746,16 +747,25 @@ public class Worker : BackgroundService
         return list;
     }
 
-    private ChatClientAgent CreateAgent(IChatClient client, string instructions, string name, List<AITool>? tools, SystemSettings? settings = null, Action<string>? onProgress = null)
+    private ChatClientAgent CreateAgent(IChatClient client, string instructions, string name, List<AITool>? tools, SystemSettings? settings = null, Action<string>? onProgress = null, string? workspaceDir = null)
     {
-        // Keep every request inside the context budget. This wraps the innermost client so
-        // it also covers the agent's internal tool-calling loop, which is where large tool
-        // outputs accumulate over a long run. Ollama clients arrive already wrapped with a
-        // budget sized to the model's real context window, so don't wrap them twice.
-        if (client is not ContextTrimmingChatClient)
+        if (!string.IsNullOrEmpty(workspaceDir))
         {
-            client = new ContextTrimmingChatClient(client, _maxContextChars);
+            var memory = CodingAgents.Worker.Agents.AgentMemoryManager.Load(workspaceDir, name);
+            if (memory.Count > 0)
+            {
+                client = new CodingAgents.Worker.Agents.PrependHistoryChatClient(client, memory);
+            }
+            client = new CodingAgents.Worker.Agents.HistoryCaptureChatClient(client, captured => 
+            {
+                CodingAgents.Worker.Agents.AgentMemoryManager.Overwrite(workspaceDir, name, memory, captured);
+            });
         }
+
+        // Ensure ContextTrimmingChatClient is at the top. 
+        // Wrapping twice is safe and avoids reflection to access protected properties.
+        int maxChars = (settings?.MaxContextTokens ?? 32000) * 4;
+        client = new ContextTrimmingChatClient(client, maxChars);
 
         if (settings != null)
         {
@@ -1043,7 +1053,7 @@ public class Worker : BackgroundService
     // verdict. Falls back to the legacy [APPROVED] sentinel if the model answers in prose.
     private async Task<(bool approved, string text)> RunReviewerAsync(
         IChatClient client, string instructions, string name,
-        WorkspaceTools tools, string prompt, CancellationToken ct)
+        WorkspaceTools tools, string prompt, string workspaceDir, CancellationToken ct)
     {
         var verdict = new VerdictBox();
 
@@ -1058,7 +1068,7 @@ public class Worker : BackgroundService
             "SubmitVerdict",
             "Call this exactly once, after you have inspected the actual changes, to record your final decision. Set approved=true only if the code is acceptable as-is; set approved=false if any changes are required. Put a brief explanation in summary."));
 
-        var agent = CreateAgent(client, instructions, name, reviewTools);
+        var agent = CreateAgent(client, instructions, name, reviewTools, null, null, workspaceDir);
         string text = await RunAgentTextAsync(agent, prompt, ct);
         if (!string.IsNullOrWhiteSpace(verdict.Summary))
         {
@@ -1184,10 +1194,10 @@ public class Worker : BackgroundService
             var analystInstructions = SystemAnalystAgent.Instructions(analystMayInspect);
 
             var analystTools = MakeTools("Analyst");
-            var analystClient = await CreateChatClientAsync(settings.AnalystModel, modelConfigs);
+            var analystClient = await CreateChatClientAsync(settings.AnalystModel, modelConfigs, settings);
             // With nothing on disk, inspection tools only invite pointless calls.
             var analystAgent = CreateAgent(analystClient, analystInstructions, "SystemAnalyst",
-                analystMayInspect ? ReadOnlyTools(analystTools) : null);
+                analystMayInspect ? ReadOnlyTools(analystTools) : null, null, null, workspaceDir);
             analystPlan = await RunAgentTextAsync(analystAgent, originalTask, ct);
             if (string.IsNullOrEmpty(analystPlan)) analystPlan = "No design plan generated.";
 
@@ -1205,7 +1215,7 @@ public class Worker : BackgroundService
 
             // 2. Engineer Review Phase — can verify the plan against real code.
             string engineerPlan;
-            var engineerClientShared = await CreateChatClientAsync(settings.EngineerModel, modelConfigs);
+            var engineerClientShared = await CreateChatClientAsync(settings.EngineerModel, modelConfigs, settings);
             if (!string.IsNullOrWhiteSpace(existingEngineerPlan) && existingEngineerPlan != "No optimized prompt generated.")
             {
                 engineerPlan = existingEngineerPlan;
@@ -1223,7 +1233,7 @@ public class Worker : BackgroundService
             var engineerInstructions = SoftwareEngineerAgent.Instructions(engineerMayInspect);
 
             var engineerAgent = CreateAgent(engineerClientShared, engineerInstructions, "SoftwareEngineer",
-                engineerMayInspect ? ReadOnlyTools(MakeTools("Engineer")) : null);
+                engineerMayInspect ? ReadOnlyTools(MakeTools("Engineer")) : null, null, null, workspaceDir);
             engineerPlan = await RunAgentTextAsync(engineerAgent, $"Technical requirements from the System Analyst:\n{analystPlan}", ct);
             if (string.IsNullOrEmpty(engineerPlan)) engineerPlan = "No optimized prompt generated.";
 
@@ -1308,7 +1318,7 @@ public class Worker : BackgroundService
                 }
                 else
                 {
-                    var execClient = await CreateChatClientAsync(settings.ExecutorModel, modelConfigs);
+                    var execClient = await CreateChatClientAsync(settings.ExecutorModel, modelConfigs, settings);
                     changedFiles = await RunAntigravityAsync(workflowId, currentInstruction, execClient, workspaceDir, settings, ct);
                 }
                 foreach (var f in changedFiles) producedFiles.Add(f);
@@ -1332,14 +1342,14 @@ public class Worker : BackgroundService
 
                 string dotNetInstructions = ReviewerAgents.DotNetInstructions;
 
-                var dnClient = await CreateChatClientAsync(settings.DotNetReviewerModel, modelConfigs);
-                var (dnApproved, dnText) = await RunReviewerAsync(dnClient, dotNetInstructions, "DotNetReviewer", reviewTools, reviewPrompt, ct);
+                var dnClient = await CreateChatClientAsync(settings.DotNetReviewerModel, modelConfigs, settings);
+                var (dnApproved, dnText) = await RunReviewerAsync(dnClient, dotNetInstructions, "DotNetReviewer", reviewTools, reviewPrompt, workspaceDir, ct);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", $"DotNetReviewer ({(dnApproved ? "APPROVED" : "ISSUES")}):\n{dnText}");
 
                 string archInstructions = ReviewerAgents.ArchitectInstructions;
 
-                var archClient = await CreateChatClientAsync(settings.ArchitectReviewerModel, modelConfigs);
-                var (archApproved, archText) = await RunReviewerAsync(archClient, archInstructions, "ArchitectureReviewer", reviewTools, reviewPrompt, ct);
+                var archClient = await CreateChatClientAsync(settings.ArchitectReviewerModel, modelConfigs, settings);
+                var (archApproved, archText) = await RunReviewerAsync(archClient, archInstructions, "ArchitectureReviewer", reviewTools, reviewPrompt, workspaceDir, ct);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", $"ArchitectureReviewer ({(archApproved ? "APPROVED" : "ISSUES")}):\n{archText}");
 
                 if (dnApproved && archApproved)
@@ -1355,7 +1365,7 @@ public class Worker : BackgroundService
 
                 string validationInstructions = SoftwareEngineerAgent.ValidationInstructions;
 
-                var validationAgent = CreateAgent(engineerClientShared, validationInstructions, "SoftwareEngineer", ReadOnlyTools(MakeTools("Engineer")));
+                var validationAgent = CreateAgent(engineerClientShared, validationInstructions, "SoftwareEngineer", ReadOnlyTools(MakeTools("Engineer")), settings, null, workspaceDir);
                 string validationText = await RunAgentTextAsync(validationAgent, $"Issues reported by reviewers:\n.NET Reviewer:\n{dnText}\n\nArchitect:\n{archText}", ct);
 
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", $"Validation Result:\n{validationText}");
@@ -1366,11 +1376,11 @@ public class Worker : BackgroundService
                     await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", "Engineer refused the issues. Asking Reviewers to assess the refusal...");
                     string refusalAssessment = $"The Software Engineer refused your issues for this reason:\n{validationText}\nDo you accept this refusal and drop the issue? Output [ACCEPTED_REFUSAL] or [REJECTED_REFUSAL].";
 
-                    var dnRefusalAgent = CreateAgent(dnClient, dotNetInstructions, "DotNetReviewer", ReadOnlyTools(reviewTools));
+                    var dnRefusalAgent = CreateAgent(dnClient, dotNetInstructions, "DotNetReviewer", ReadOnlyTools(reviewTools), settings, null, workspaceDir);
                     string dnRefusalText = await RunAgentTextAsync(dnRefusalAgent, refusalAssessment, ct);
                     await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", $"DotNetReviewer on Refusal: {dnRefusalText}");
 
-                    var archRefusalAgent = CreateAgent(archClient, archInstructions, "ArchitectureReviewer", ReadOnlyTools(reviewTools));
+                    var archRefusalAgent = CreateAgent(archClient, archInstructions, "ArchitectureReviewer", ReadOnlyTools(reviewTools), settings, null, workspaceDir);
                     string archRefusalText = await RunAgentTextAsync(archRefusalAgent, refusalAssessment, ct);
                     await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", $"ArchitectureReviewer on Refusal: {archRefusalText}");
 
@@ -1386,7 +1396,7 @@ public class Worker : BackgroundService
                     else
                     {
                         await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", "Reviewers rejected the refusal. Forcing the Engineer to generate fix instructions...");
-                        var forcedAgent = CreateAgent(engineerClientShared, SoftwareEngineerAgent.ForcedFixInstructions, SoftwareEngineerAgent.Name, null);
+                        var forcedAgent = CreateAgent(engineerClientShared, SoftwareEngineerAgent.ForcedFixInstructions, SoftwareEngineerAgent.Name, null, settings, null, workspaceDir);
                         string forcedText = await RunAgentTextAsync(forcedAgent, $"Issues:\n{dnText}\n{archText}", ct);
                         currentInstruction = string.IsNullOrEmpty(forcedText) ? "Fix the issues." : forcedText;
                     }
@@ -1879,6 +1889,20 @@ public sealed class ContextTrimmingChatClient : DelegatingChatClient
             }
         }
         result.RemoveAll(m => m.Contents.Count == 0);
+
+        // Ollama drops older messages if the payload exceeds num_ctx. If it drops all User
+        // messages, Llama 3.1 tool templates crash with "No user query found".
+        // To guarantee a User message survives server-side truncation, inject one at the very end
+        // if the last message is a Tool result.
+        if (result.Count > 0 && result.Last().Role == ChatRole.Tool)
+        {
+            result.Add(new ChatMessage(ChatRole.User, "Please proceed based on the tool results."));
+        }
+        else if (!result.Any(m => m.Role == ChatRole.User))
+        {
+            result.Add(new ChatMessage(ChatRole.User, "(Continuing execution)"));
+        }
+
         return result;
     }
 }

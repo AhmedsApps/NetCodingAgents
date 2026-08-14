@@ -22,7 +22,7 @@ For each task state exactly which file to create and what that file must contain
 Do NOT look at or ask about any existing codebase.";
 
     private const string InspectionAllowed =
-        "\nThe requirements explicitly reference existing code, so you may use ListFiles, SearchInFiles and ReadFile to check those specific items.";
+        "\nThe requirements explicitly reference existing code, so you may use ListFiles, SearchInFiles and ReadFile to check those specific items, edit only if it is necessary.";
 
     /// <summary>Used when reviewers reject the work and the engineer must judge their findings.</summary>
     public const string ValidationInstructions = @"You are the Lead Software Engineer. Reviewers have rejected the current code and reported issues.
