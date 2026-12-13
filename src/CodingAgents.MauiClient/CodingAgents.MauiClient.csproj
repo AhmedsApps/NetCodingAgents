@@ -66,7 +66,19 @@
         <MauiAsset Include="Resources\Raw\**" LogicalName="%(RecursiveDir)%(Filename)%(Extension)" />
     </ItemGroup>
 
+    <!-- App settings, embedded into the assembly and read in MauiProgram.
+         Debug: appsettings.json + appsettings.Development.json.
+         Release: appsettings.json + appsettings.Production.json (git-ignored, optional). -->
     <ItemGroup>
+        <EmbeddedResource Include="appsettings.json" LogicalName="appsettings.json" />
+        <EmbeddedResource Include="appsettings.Development.json" LogicalName="appsettings.Development.json" Condition="'$(Configuration)' == 'Debug'" />
+        <EmbeddedResource Include="appsettings.Production.json" LogicalName="appsettings.Production.json" Condition="'$(Configuration)' != 'Debug' And Exists('appsettings.Production.json')" />
+        <Content Remove="appsettings*.json" />
+        <None Remove="appsettings*.json" />
+    </ItemGroup>
+
+    <ItemGroup>
+        <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="10.0.0" />
         <PackageReference Include="Microsoft.Maui.Controls" Version="$(MauiVersion)" />
         <PackageReference Include="Microsoft.AspNetCore.Components.WebView.Maui" Version="$(MauiVersion)" />
         <PackageReference Include="Microsoft.Extensions.Logging.Debug" Version="10.0.0" />

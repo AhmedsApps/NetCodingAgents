@@ -26,8 +26,14 @@ relevant file. This page lists them all in one place.
 |---|---|
 | `ServerUrl` | Base URL of the server. Must also appear in the server's `AllowedOrigins`. |
 
-### `src/CodingAgents.MauiClient/Components/Pages/Home.razor`
-Set `ServerUrl` for both the `DEBUG` and release branches.
+### `src/CodingAgents.MauiClient/appsettings*.json`
+| File | Used by | What to put there |
+|---|---|---|
+| `appsettings.Development.json` | Debug builds | `ServerUrl` of your local server. On the Android emulator `localhost` is rewritten to `10.0.2.2`. |
+| `appsettings.json` | Release builds | Default `ServerUrl`. |
+| `appsettings.Production.json` | Release builds (optional, git-ignored) | Your real deployed `ServerUrl`. Overrides `appsettings.json`. |
+
+These files are embedded into the app at build time, so rebuild after you change them.
 
 ## 2. Optional settings
 

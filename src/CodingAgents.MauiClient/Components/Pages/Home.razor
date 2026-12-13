@@ -1,15 +1,8 @@
 @page "/"
 @using CodingAgents.Client
+@using Microsoft.Extensions.Configuration
+@inject IConfiguration Configuration
 
-<Chat ServerUrl="@ServerUrl" />
-
-@code {
-    // Base URL of the CodingAgents server (the app that hosts /chathub).
-#if DEBUG
-    // REPLACE WITH: the URL your server listens on while developing locally.
-    private string ServerUrl = "http://localhost:5111";
-#else
-    // REPLACE WITH: your deployed server URL, e.g. "https://chat.example.com/"
-    private string ServerUrl = "https://localhost:7150/";
-#endif
-}
+@* Base URL of the CodingAgents server (the app that hosts /chathub).
+   Set it in appsettings.json / appsettings.Development.json / appsettings.Production.json. *@
+<Chat ServerUrl="@Configuration["ServerUrl"]" />
