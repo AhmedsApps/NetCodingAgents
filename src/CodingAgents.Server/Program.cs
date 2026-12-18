@@ -45,6 +45,7 @@ builder.Services.AddSingleton<PasswordService>();
 builder.Services.AddSingleton<TokenStore>();
 
 // Add Workflow Manager
+builder.Services.AddSingleton<WorkflowStatusService>();
 builder.Services.AddSingleton<WorkflowManager>();
 
 // Add Background monitoring service
@@ -171,6 +172,31 @@ try
                         PasswordSalt nvarchar(max) NOT NULL
                     );
                 END
+
+                -- Loop-detection / context settings (added after databases restored from older
+                -- backups were created). Add-only: never alters or drops existing data.
+                IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='AgentMemories' and xtype='U')
+                BEGIN
+                    CREATE TABLE AgentMemories (
+                        Id uniqueidentifier NOT NULL PRIMARY KEY,
+                        WorkspaceKey nvarchar(400) NOT NULL,
+                        Role nvarchar(100) NOT NULL,
+                        MessagesJson nvarchar(max) NOT NULL,
+                        UpdatedAt datetime2 NOT NULL
+                    );
+                    CREATE UNIQUE INDEX IX_AgentMemories_WorkspaceKey_Role ON AgentMemories (WorkspaceKey, Role);
+                END
+
+                IF COL_LENGTH('Settings', 'MaxContextTokens') IS NULL
+                    ALTER TABLE Settings ADD MaxContextTokens int NOT NULL DEFAULT 32000;
+                IF COL_LENGTH('Settings', 'MaxRepeatedToolCalls') IS NULL
+                    ALTER TABLE Settings ADD MaxRepeatedToolCalls int NOT NULL DEFAULT 5;
+                IF COL_LENGTH('Settings', 'CommandIdleTimeoutMinutes') IS NULL
+                    ALTER TABLE Settings ADD CommandIdleTimeoutMinutes int NOT NULL DEFAULT 5;
+                IF COL_LENGTH('Settings', 'ReflectionTurnInterval') IS NULL
+                    ALTER TABLE Settings ADD ReflectionTurnInterval int NOT NULL DEFAULT 20;
+                IF COL_LENGTH('Settings', 'MaxConsecutiveErrors') IS NULL
+                    ALTER TABLE Settings ADD MaxConsecutiveErrors int NOT NULL DEFAULT 4;
             ");
         }
         catch (Exception ex)
@@ -190,37 +216,19 @@ try
             db.SaveChanges();
         }
 
-        // Reconcile workflows left in a non-terminal state by a previous run or crash,
-        // otherwise they stay stuck (e.g. "Executing") forever with no worker to finish them.
+        // Reconcile workflows left unfinished by a previous server run. Pending ones never
+        // reached a worker and are queued. In-flight ones are NOT failed here: a deploy
+        // restarts the server while the worker keeps running them, and failing them made the
+        // status flip Failed -> running again when the worker reported in. They are checked
+        // after a grace period instead (WorkflowManager.FailUnclaimedAfterGraceAsync).
         try
         {
-            var settledStatuses = new[] { "Completed", "Failed", "Stalemate", "Queued" };
-            var orphaned = db.Workflows.Where(w => !settledStatuses.Contains(w.Status)).ToList();
-            foreach (var wf in orphaned)
-            {
-                if (wf.Status == "Pending")
-                {
-                    // Never got relayed to a worker; safe to re-queue and run later.
-                    wf.Status = "Queued";
-                }
-                else
-                {
-                    // Was mid-execution; the executor may have partially applied changes,
-                    // so fail it rather than silently restarting a non-idempotent pipeline.
-                    wf.Status = "Failed";
-                    db.WorkflowLogs.Add(new CodingAgents.Shared.WorkflowLog
-                    {
-                        WorkflowId = wf.Id,
-                        Stage = "System",
-                        Message = "Server restarted while this workflow was in progress. It was interrupted and marked as failed. Please resubmit if needed.",
-                        Timestamp = DateTime.UtcNow
-                    });
-                }
-            }
-            if (orphaned.Count > 0)
+            var pending = db.Workflows.Where(w => w.Status == "Pending").ToList();
+            foreach (var wf in pending) wf.Status = "Queued";
+            if (pending.Count > 0)
             {
                 db.SaveChanges();
-                Console.WriteLine($"[Startup Reconcile] Reconciled {orphaned.Count} interrupted workflow(s).");
+                Console.WriteLine($"[Startup Reconcile] Queued {pending.Count} workflow(s) that never started.");
             }
         }
         catch (Exception ex)
@@ -287,5 +295,9 @@ app.UseCors();
 app.MapGet("/", () => "CodingAgents ASP.NET Core SignalR Server is running.");
 
 app.MapHub<ChatHub>("/chathub");
+
+// Workflows that were in progress when the server (re)started: give the worker time to
+// reconnect and claim them, then fail only those nobody is running.
+_ = app.Services.GetRequiredService<WorkflowManager>().FailUnclaimedAfterGraceAsync(TimeSpan.FromSeconds(90));
 
 app.Run();

@@ -11,17 +11,27 @@ using CodingAgents.Server.Hubs;
 
 namespace CodingAgents.Server.Services;
 
+/// <summary>
+/// Dispatches workflows to the worker. All status changes go through
+/// <see cref="WorkflowStatusService"/>, which saves and publishes them.
+/// </summary>
 public class WorkflowManager
 {
+    // Time a worker gets to reconnect (network blip, server restart during a deploy) before
+    // its in-flight workflows are treated as abandoned.
+    public static readonly TimeSpan ReconnectGrace = TimeSpan.FromSeconds(90);
+
     private readonly IServiceProvider _serviceProvider;
     private readonly IHubContext<ChatHub> _hubContext;
     private readonly WorkerRegistry _workers;
+    private readonly WorkflowStatusService _status;
 
-    public WorkflowManager(IServiceProvider serviceProvider, IHubContext<ChatHub> hubContext, WorkerRegistry workers)
+    public WorkflowManager(IServiceProvider serviceProvider, IHubContext<ChatHub> hubContext, WorkerRegistry workers, WorkflowStatusService status)
     {
         _serviceProvider = serviceProvider;
         _hubContext = hubContext;
         _workers = workers;
+        _status = status;
     }
 
     public void StartWorkflow(Guid workflowId)
@@ -34,89 +44,109 @@ public class WorkflowManager
         using var scope = _serviceProvider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ChatDbContext>();
 
-        var queuedTasks = await db.Workflows
-            .Where(w => w.Status == "Queued")
+        var queued = await db.Workflows
+            .Where(w => w.Status == WorkflowStatuses.Queued)
             .OrderBy(w => w.CreatedAt)
+            .Select(w => w.Id)
             .ToListAsync();
 
-        if (queuedTasks.Any())
+        foreach (var id in queued)
         {
-            foreach (var task in queuedTasks)
-            {
-                _ = Task.Run(() => DispatchWorkflowAsync(task.Id));
-            }
+            _ = Task.Run(() => DispatchWorkflowAsync(id));
         }
     }
 
     /// <summary>
-    /// Re-queues workflows whose owning worker disconnected mid-execution so they can be
-    /// picked up by the next available worker instead of being stuck forever.
+    /// A worker disconnected. Its workflows are re-queued only if no worker has claimed them
+    /// back after <see cref="ReconnectGrace"/>. Before, they were re-queued at once, so a
+    /// brief disconnect made the same workflow both "Queued" and still running on the worker.
     /// </summary>
-    /// <remarks>
-    /// Resuming re-runs the pipeline from the start; the executor step is not idempotent,
-    /// so a partially-applied workflow may re-apply some changes on the next run.
-    /// </remarks>
-    public async Task RequeueInterruptedWorkflowsAsync(IReadOnlyCollection<Guid> workflowIds)
+    public void RequeueInterruptedWorkflowsAfterGrace(IReadOnlyCollection<Guid> workflowIds)
     {
         if (workflowIds.Count == 0) return;
-
-        using var scope = _serviceProvider.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<ChatDbContext>();
-
-        var settledStatuses = new[] { "Completed", "Failed", "Stalemate", "Queued" };
-        bool anyRequeued = false;
-
-        foreach (var workflowId in workflowIds)
+        _ = Task.Run(async () =>
         {
-            // Only re-queue if still in-flight; if it settled between the disconnect and
-            // now (a completion message racing in), leave it as-is.
-            int updated = await db.Workflows
-                .Where(w => w.Id == workflowId && !settledStatuses.Contains(w.Status))
-                .ExecuteUpdateAsync(s => s.SetProperty(w => w.Status, "Queued"));
-
-            if (updated > 0)
+            await Task.Delay(ReconnectGrace);
+            bool anyRequeued = false;
+            foreach (var workflowId in workflowIds)
             {
-                anyRequeued = true;
-                await LogProgressAsync(workflowId, "Queue", "The worker running this workflow disconnected. It has been re-queued and will resume when a worker is available.");
+                if (_workers.IsOwnedByConnectedWorker(workflowId)) continue; // reclaimed after reconnect
+
+                bool requeued = await _status.TransitionAsync(workflowId, WorkflowStatuses.Queued,
+                    InFlightStatusesInDb(workflowId));
+                if (requeued)
+                {
+                    anyRequeued = true;
+                    await LogProgressAsync(workflowId, "Queue",
+                        $"The worker running this workflow disconnected and did not come back within {ReconnectGrace.TotalSeconds:0} seconds. It was re-queued and will resume when a worker is available.");
+                }
+            }
+            if (anyRequeued && _workers.IsAnyConnected) await ProcessQueueAsync();
+        });
+    }
+
+    /// <summary>
+    /// After a server (re)start: fails workflows that were in progress but that no worker
+    /// claimed within the grace period. Workflows the worker is still running are left alone.
+    /// </summary>
+    public async Task FailUnclaimedAfterGraceAsync(TimeSpan grace)
+    {
+        try
+        {
+            await Task.Delay(grace);
+            using var scope = _serviceProvider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ChatDbContext>();
+            var inFlight = await db.Workflows
+                .Where(w => w.Status != WorkflowStatuses.Pending && w.Status != WorkflowStatuses.Queued
+                         && w.Status != WorkflowStatuses.Completed && w.Status != WorkflowStatuses.Failed
+                         && w.Status != WorkflowStatuses.Stalemate && w.Status != WorkflowStatuses.Cancelled)
+                .Select(w => w.Id)
+                .ToListAsync();
+
+            foreach (var id in inFlight.Where(id => !_workers.IsOwnedByConnectedWorker(id)))
+            {
+                await _status.SetAsync(id, WorkflowStatuses.Failed);
+                await LogProgressAsync(id, "Error",
+                    $"This workflow was in progress when the server restarted, and no worker resumed it within {grace.TotalSeconds:0} seconds, so it was marked as failed. Send a follow-up to continue it.");
             }
         }
-
-        // If another worker is still connected, dispatch the re-queued work now; otherwise
-        // it waits until a worker reconnects and asks the server to drain the queue.
-        if (anyRequeued && _workers.IsAnyConnected)
+        catch (Exception ex)
         {
-            await ProcessQueueAsync();
+            Console.WriteLine($"[Startup Reconcile Error] {ex.Message}");
         }
+    }
+
+    // Any status that means "a worker is running it". Read fresh so a status written after the
+    // disconnect (e.g. the worker finished just before dropping) is respected.
+    private string[] InFlightStatusesInDb(Guid workflowId)
+    {
+        using var scope = _serviceProvider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ChatDbContext>();
+        var current = db.Workflows.Where(w => w.Id == workflowId).Select(w => w.Status).FirstOrDefault();
+        return current == null || WorkflowStatuses.IsFinished(current) || current == WorkflowStatuses.Queued
+            ? Array.Empty<string>()
+            : new[] { current };
     }
 
     private async Task DispatchWorkflowAsync(Guid workflowId)
     {
-        using var scope = _serviceProvider.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<ChatDbContext>();
-
         // Atomically claim the workflow so it can only be dispatched once, even if both
-        // StartWorkflow and ProcessQueueAsync race to pick it up. The conditional update
-        // succeeds for exactly one caller; everyone else sees 0 rows affected and bails.
-        int claimed = await db.Workflows
-            .Where(w => w.Id == workflowId && (w.Status == "Pending" || w.Status == "Queued"))
-            .ExecuteUpdateAsync(s => s.SetProperty(w => w.Status, "Executing"));
-
-        if (claimed == 0) return;
+        // StartWorkflow and ProcessQueueAsync race to pick it up.
+        if (!await _status.TransitionAsync(workflowId, WorkflowStatuses.Executing, WorkflowStatuses.Pending, WorkflowStatuses.Queued))
+            return;
 
         try
         {
             var workerConnectionId = _workers.GetWorkerConnectionId();
             if (string.IsNullOrEmpty(workerConnectionId))
             {
-                // No worker online right now: put it back on the queue so it runs
-                // automatically the next time a worker connects and drains the queue.
-                await db.Workflows
-                    .Where(w => w.Id == workflowId)
-                    .ExecuteUpdateAsync(s => s.SetProperty(w => w.Status, "Queued"));
+                await _status.SetAsync(workflowId, WorkflowStatuses.Queued);
                 await LogProgressAsync(workflowId, "Queue", "Local PC Agent Worker is offline. Task queued; it will run automatically when a worker connects.");
                 return;
             }
 
+            using var scope = _serviceProvider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ChatDbContext>();
             // Include any plans already produced so a resumed workflow doesn't redo the
             // analyst and engineer phases from scratch.
             var meta = await db.Workflows
@@ -139,9 +169,7 @@ public class WorkflowManager
         catch (Exception ex)
         {
             _workers.ReleaseWorkflow(workflowId);
-            await db.Workflows
-                .Where(w => w.Id == workflowId)
-                .ExecuteUpdateAsync(s => s.SetProperty(w => w.Status, "Failed"));
+            await _status.SetAsync(workflowId, WorkflowStatuses.Failed);
             await LogProgressAsync(workflowId, "Error", $"Dispatcher Error: {ex.Message}");
         }
     }
@@ -171,8 +199,6 @@ public class WorkflowManager
                 Message = message,
                 Timestamp = log.Timestamp
             });
-
-            await _hubContext.Clients.All.SendAsync("ReceiveWorkflowUpdate");
         }
         catch (Exception ex)
         {

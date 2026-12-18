@@ -174,6 +174,8 @@ public class WorkflowDto
     public DateTime CreatedAt { get; set; }
     public DateTime? ExecutedAt { get; set; }
     public string WorkspacePath { get; set; } = string.Empty;
+    /// <summary>Plain description of where the workflow is now, e.g. "Executor · iteration 1".</summary>
+    public string CurrentStep { get; set; } = string.Empty;
 }
 
 public class WorkflowLogDto
@@ -182,4 +184,97 @@ public class WorkflowLogDto
     public string Stage { get; set; } = string.Empty;
     public string Message { get; set; } = string.Empty;
     public DateTime Timestamp { get; set; }
+}
+
+/// <summary>
+/// The step a workflow follow-up starts from. "Auto" asks the worker to read the follow-up
+/// text and pick the step; below <see cref="AutoConfidenceThreshold"/> it asks the user.
+/// </summary>
+public static class WorkflowStartStage
+{
+    public const string Auto = "Auto";
+    public const string Analyst = "Analyst";
+    public const string Engineer = "Engineer";
+    public const string Executor = "Executor";
+    public const string Review = "Review";
+
+    public static readonly string[] Explicit = { Analyst, Engineer, Executor, Review };
+
+    /// <summary>Minimum detection confidence (0-100) to start without asking the user.</summary>
+    public const int AutoConfidenceThreshold = 75;
+
+    /// <summary>Workflow status while the worker waits for the user to pick the step.</summary>
+    public const string AwaitingConfirmationStatus = "AwaitingStageConfirmation";
+
+    /// <summary>Prefix of the log line that carries the worker's best guess for the UI.</summary>
+    public const string ConfirmationLogPrefix = "🧭 Which step should the follow-up start from?";
+
+    public static bool IsValid(string? stage) =>
+        stage == Auto || Array.IndexOf(Explicit, stage) >= 0;
+}
+
+/// <summary>
+/// An agent's memory for one project folder, stored in the server database (never in the
+/// project folder). MessagesJson holds only user/assistant text, capped by the worker.
+/// </summary>
+public class AgentMemoryEntry
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    /// <summary>Normalized (full, lower-case) path of the project folder.</summary>
+    public string WorkspaceKey { get; set; } = string.Empty;
+    public string Role { get; set; } = string.Empty;
+    public string MessagesJson { get; set; } = "[]";
+    public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
+}
+
+
+/// <summary>
+/// Workflow statuses and the human-readable current step derived from them. The server is
+/// the only place that sets a status (WorkflowStatusService); everything else reads it.
+/// </summary>
+public static class WorkflowStatuses
+{
+    public const string Pending = "Pending";
+    public const string Queued = "Queued";
+    public const string Executing = "Executing";
+    public const string ChoosingStartStep = "ChoosingStartStep";
+    public const string Completed = "Completed";
+    public const string Failed = "Failed";
+    public const string Stalemate = "Stalemate";
+    public const string Cancelling = "Cancelling";
+    public const string Cancelled = "Cancelled";
+    public const string AwaitingRetryConfirmation = "AwaitingRetryConfirmation";
+
+    /// <summary>Statuses after which the workflow does nothing until the user acts.</summary>
+    public static bool IsFinished(string? status) =>
+        status is Completed or Failed or Stalemate or Cancelled;
+
+    public static string DescribeStep(string? status, string? analystPlan, string? engineerPlan)
+    {
+        status ??= "";
+        var iteration = System.Text.RegularExpressions.Regex.Match(status, @"Iteration (\d+)");
+        string it = iteration.Success ? $" · iteration {iteration.Groups[1].Value}" : "";
+
+        if (status.StartsWith("Applying Fixes")) return "Executor" + it;
+        if (status.StartsWith("Reviewing")) return "Reviewers (.NET + Architect)" + it;
+        if (status.StartsWith("Validating")) return "Engineer validating review issues" + it;
+
+        return status switch
+        {
+            Pending => "Waiting to start",
+            Queued => "Queued: waits for the worker",
+            ChoosingStartStep => "Choosing the step to start from",
+            WorkflowStartStage.AwaitingConfirmationStatus => "Waiting for you: pick the step to start from",
+            AwaitingRetryConfirmation => "Waiting for you: retry or accept",
+            Completed => "Done",
+            Failed => "Failed",
+            Stalemate => "Stopped: reviewers never agreed",
+            Cancelling => "Stopping...",
+            Cancelled => "Cancelled",
+            Executing when string.IsNullOrWhiteSpace(analystPlan) => "System Analyst",
+            Executing when string.IsNullOrWhiteSpace(engineerPlan) => "Software Engineer (planning)",
+            Executing => "Running",
+            _ => status,
+        };
+    }
 }

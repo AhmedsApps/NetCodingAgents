@@ -23,6 +23,15 @@ using System.Text.Json.Nodes;
 using System.Globalization;
 using System.Collections.Concurrent;
 
+// Only one worker per machine. Several workers connected to the server take the same tasks
+// and work over each other. Exit code 3 tells start-worker.ps1 not to keep restarting.
+using var singleWorker = new Mutex(true, @"Global\CodingAgentsWorker", out bool isOnlyWorker);
+if (!isOnlyWorker)
+{
+    Console.Error.WriteLine("Another CodingAgents worker is already running on this machine. This one is exiting.");
+    return 3;
+}
+
 var builder = Host.CreateApplicationBuilder(args);
 
 // Configure as a Windows Service if running as one
@@ -35,6 +44,7 @@ builder.Services.AddHostedService<Worker>();
 
 var host = builder.Build();
 await host.RunAsync();
+return 0;
 
 public class Worker : BackgroundService
 {
@@ -49,6 +59,13 @@ public class Worker : BackgroundService
     // Ollama model used to embed messages for semantic recall. Set to "" to disable recall.
     private readonly string _embeddingModel;
     private readonly string _ollamaUrl;
+    // Sent as "think" to Ollama models that support thinking. Off by default: a thinking
+    // model otherwise reasons at length before every tool call, and that reasoning was
+    // leaking into the plans. Configurable via "OllamaThink".
+    private readonly bool _ollamaThink;
+    // How long Ollama keeps the model loaded after a call, so the pipeline's agents don't
+    // reload it between stages. Configurable via "OllamaKeepAlive".
+    private readonly string _ollamaKeepAlive;
 
     // Cancellation sources for workflows currently running, keyed by workflow id, so a
     // user-requested Stop can cancel the specific in-flight pipeline.
@@ -65,7 +82,6 @@ public class Worker : BackgroundService
     private readonly string _claudeDir;
     private readonly string _logPath;
     private readonly string _tokensPath;
-    private bool _wasBlocked = false;
 
     public Worker(ILogger<Worker> logger, Microsoft.Extensions.Configuration.IConfiguration configuration)
     {
@@ -79,6 +95,8 @@ public class Worker : BackgroundService
         _maxContextChars = int.TryParse(configuration["MaxContextChars"], out var mcc) && mcc > 4000 ? mcc : 48000;
         _embeddingModel = configuration["EmbeddingModel"] ?? "nomic-embed-text";
         _ollamaUrl = configuration["OllamaUrl"] ?? "http://localhost:11434/";
+        _ollamaThink = bool.TryParse(configuration["OllamaThink"], out var think) && think;
+        _ollamaKeepAlive = string.IsNullOrWhiteSpace(configuration["OllamaKeepAlive"]) ? "30m" : configuration["OllamaKeepAlive"]!;
 
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         // Root under which each chat session / workflow gets its own isolated working folder.
@@ -89,6 +107,22 @@ public class Worker : BackgroundService
         _claudeDir = Path.Combine(localAppData, @"Packages\Claude_pzs8sxrjxfjjc\LocalCache\Roaming\Claude");
         _logPath = Path.Combine(_claudeDir, @"logs\main.log");
         _tokensPath = Path.Combine(_claudeDir, "buddy-tokens.json");
+    }
+
+    // Tells the server which workflows this worker is still running after a (re)connect, so
+    // it doesn't re-queue or fail them while they are in progress here.
+    private async Task ReportRunningWorkflowsAsync(CancellationToken ct)
+    {
+        try
+        {
+            var ids = _runningWorkflows.Keys.ToList();
+            if (ids.Count > 0)
+            {
+                await _connection!.InvokeAsync("ReportRunningWorkflows", ids, ct);
+                _logger.LogInformation("Reported {Count} running workflow(s) to the server.", ids.Count);
+            }
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Could not report running workflows to the server."); }
     }
 
     // Returns (creating if needed) the isolated working folder for a task, so each chat
@@ -104,9 +138,9 @@ public class Worker : BackgroundService
     {
         _logger.LogInformation("CodingAgents Worker starting...");
 
-        // Check the environment before touching the network: if something local is missing
-        // the user should see it even when the server is unreachable.
-        await ReportEnvironmentAsync(stoppingToken);
+        // No tool or provider is probed at startup (Ollama, Claude Code, dotnet...): the worker
+        // is generic, and each one is checked only when a task is about to use it
+        // (e.g. CreateChatClientAsync verifies the model right before an agent runs).
         
         // 1. Initialize SignalR Connection
         var hubUrl = $"{_serverUrl.TrimEnd('/')}/chathub";
@@ -127,10 +161,21 @@ public class Worker : BackgroundService
             StartWorkflowRun(workflowId, originalTask, workspacePath, analystPlan, engineerPlan, stoppingToken);
         });
 
-        _connection.On<Guid, string, string>("ExecuteWorkflowFollowUp", (workflowId, message, workspacePath) =>
+        // A follow-up keeps the original task and the saved plans; the pipeline decides which
+        // step to start from (chosen in the UI, or "Auto"). It no longer always re-plans.
+        _connection.On<Guid, string, string, string, string, string, string>("ExecuteWorkflowFollowUp",
+            (workflowId, message, workspacePath, startStage, originalTask, analystPlan, engineerPlan) =>
         {
-            // A follow-up is a new instruction, so the team re-plans from scratch.
-            StartWorkflowRun(workflowId, message, workspacePath, string.Empty, string.Empty, stoppingToken);
+            StartWorkflowRun(workflowId, originalTask, workspacePath, analystPlan ?? "", engineerPlan ?? "", stoppingToken,
+                followUp: message, startStage: WorkflowStartStage.IsValid(startStage) ? startStage : WorkflowStartStage.Auto);
+        });
+
+        _connection.On<Guid, string>("OnStageDecision", (workflowId, stage) =>
+        {
+            if (_stageWaiters.TryGetValue(workflowId, out var tcs) && Array.IndexOf(WorkflowStartStage.Explicit, stage) >= 0)
+            {
+                tcs.TrySetResult(stage);
+            }
         });
 
         _connection.On<Guid>("CancelWorkflow", (workflowId) =>
@@ -209,6 +254,7 @@ public class Worker : BackgroundService
             if (await _connection.InvokeAsync<bool>("RegisterWorker", _workerKey, stoppingToken))
             {
                 _logger.LogInformation("Worker re-registered successfully with cloud hub.");
+                await ReportRunningWorkflowsAsync(stoppingToken);
             }
             else
             {
@@ -219,24 +265,10 @@ public class Worker : BackgroundService
         // 2. Initial connection attempt
         await StartInfiniteReconnectionLoop(stoppingToken);
 
-        // 3. Start local rate limit monitoring loop
-        _logger.LogInformation("Rate limit checker started. Checking Claude limits every 5 minutes...");
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(5));
-        try
-        {
-            while (!stoppingToken.IsCancellationRequested && await timer.WaitForNextTickAsync(stoppingToken))
-            {
-                await RunRateLimitCheckAsync();
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            _logger.LogInformation("Worker rate limit check thread stopping.");
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error in local rate limit monitoring loop.");
-        }
+        // 3. Wait for work. Nothing is polled in the background: tool-specific checks (such as
+        // the Claude Code usage limit) run only when a task is about to use that tool.
+        try { await Task.Delay(Timeout.Infinite, stoppingToken); }
+        catch (OperationCanceledException) { _logger.LogInformation("Worker stopping."); }
     }
 
     /// <summary>
@@ -405,6 +437,7 @@ public class Worker : BackgroundService
                     continue;
                 }
                 _logger.LogInformation("Worker registered successfully with cloud hub.");
+                await ReportRunningWorkflowsAsync(stoppingToken);
 
                 await EnsureModelConfigurationAsync(stoppingToken);
 
@@ -606,27 +639,45 @@ public class Worker : BackgroundService
     /// machine - which is why a prompt that fits here can overflow there.
     /// </summary>
     private async Task<int?> GetOllamaContextLengthAsync(string baseUrl, string model)
+        => (await GetOllamaModelInfoAsync(baseUrl, model)).ContextLength;
+
+    /// <summary>Reads a model's maximum context length and whether it supports thinking.</summary>
+    private async Task<(int? ContextLength, bool SupportsThinking)> GetOllamaModelInfoAsync(string baseUrl, string model)
     {
+        int? contextLength = null;
+        bool supportsThinking = false;
         try
         {
             using var http = new HttpClient { BaseAddress = new Uri(baseUrl), Timeout = TimeSpan.FromSeconds(15) };
             using var resp = await http.PostAsJsonAsync("api/show", new { model });
-            if (!resp.IsSuccessStatusCode) return null;
+            if (!resp.IsSuccessStatusCode) return (null, false);
 
             var json = JsonNode.Parse(await resp.Content.ReadAsStringAsync());
-            if (json?["model_info"] is not JsonObject info) return null;
 
-            foreach (var kv in info)
+            if (json?["capabilities"] is JsonArray caps)
             {
-                if (kv.Key.EndsWith(".context_length", StringComparison.OrdinalIgnoreCase)
-                    && kv.Value is JsonValue v && v.TryGetValue<int>(out var len) && len > 0)
+                foreach (var c in caps)
                 {
-                    return len;
+                    if (string.Equals(c?.GetValue<string>(), "thinking", StringComparison.OrdinalIgnoreCase))
+                        supportsThinking = true;
+                }
+            }
+
+            if (json?["model_info"] is JsonObject info)
+            {
+                foreach (var kv in info)
+                {
+                    if (kv.Key.EndsWith(".context_length", StringComparison.OrdinalIgnoreCase)
+                        && kv.Value is JsonValue v && v.TryGetValue<int>(out var len) && len > 0)
+                    {
+                        contextLength = len;
+                        break;
+                    }
                 }
             }
         }
         catch { /* fall back to the configured default */ }
-        return null;
+        return (contextLength, supportsThinking);
     }
 
     /// <summary>Character budget that safely fits a context window, leaving room to reply.</summary>
@@ -675,7 +726,18 @@ public class Worker : BackgroundService
                 $"No Ollama model name is configured for setting '{modelSettingName}'. Configure it in the model settings.");
         }
 
-        var httpClient = new HttpClient { BaseAddress = new Uri(ollamaBaseUrl), Timeout = Timeout.InfiniteTimeSpan };
+        // Context actually requested from Ollama: the user's MaxContextTokens setting, never
+        // more than the model supports. Without an explicit num_ctx Ollama reserves the
+        // model's whole window (262,144 tokens observed), which forces most of the model off
+        // the GPU and onto the CPU.
+        var (detectedCtx, supportsThinking) = await GetOllamaModelInfoAsync(ollamaBaseUrl, targetModel);
+        int numCtx = Math.Max(4096, Math.Min(settings.MaxContextTokens, detectedCtx ?? settings.MaxContextTokens));
+
+        var httpClient = new HttpClient(new OllamaRequestTuningHandler(
+                numCtx,
+                supportsThinking ? _ollamaThink : null,
+                _ollamaKeepAlive))
+            { BaseAddress = new Uri(ollamaBaseUrl), Timeout = Timeout.InfiniteTimeSpan };
         var ollamaClient = new OllamaApiClient(httpClient);
 
         // Verify the configured model is actually installed. Previously the code silently
@@ -703,18 +765,16 @@ public class Worker : BackgroundService
 
         ollamaClient.SelectedModel = targetModel;
 
-        // Size the context budget to what this machine can actually hold, rather than a
-        // fixed number that may overflow on a smaller GPU.
-        int userMaxChars = settings.MaxContextTokens * 4;
-        var detected = await GetOllamaContextLengthAsync(ollamaBaseUrl, targetModel);
-        int budget = detected.HasValue
-            ? Math.Min(userMaxChars, BudgetForContext(detected.Value))
-            : userMaxChars;
+        // Size the character budget to the num_ctx actually requested, leaving room to reply.
+        int budget = BudgetForContext(numCtx);
 
         _logger.LogInformation(
-            "Model '{Model}': context {Ctx}, using a {Budget} character budget per request.",
+            "Model '{Model}': max context {Max}, num_ctx {NumCtx}, think {Think}, keep_alive {KeepAlive}, {Budget} character budget per request.",
             targetModel,
-            detected.HasValue ? $"{detected} tokens" : "unknown",
+            detectedCtx.HasValue ? $"{detectedCtx} tokens" : "unknown",
+            numCtx,
+            supportsThinking ? _ollamaThink.ToString() : "n/a",
+            _ollamaKeepAlive,
             budget);
 
         return new ContextTrimmingChatClient(ollamaClient, budget);
@@ -728,6 +788,7 @@ public class Worker : BackgroundService
         AIFunctionFactory.Create(t.ListFiles),
         AIFunctionFactory.Create(t.ReadFile),
         AIFunctionFactory.Create(t.SearchInFiles),
+        AIFunctionFactory.Create(t.ReadReference),
     };
 
     // Read tools plus the ability to run build/test/git commands (for reviewers).
@@ -749,16 +810,32 @@ public class Worker : BackgroundService
 
     private ChatClientAgent CreateAgent(IChatClient client, string instructions, string name, List<AITool>? tools, SystemSettings? settings = null, Action<string>? onProgress = null, string? workspaceDir = null)
     {
-        if (!string.IsNullOrEmpty(workspaceDir))
+        if (!string.IsNullOrEmpty(workspaceDir) && _connection != null)
         {
-            var memory = CodingAgents.Worker.Agents.AgentMemoryManager.Load(workspaceDir, name);
-            if (memory.Count > 0)
+            // Memory is stored in the server database (keyed by folder + role), loaded once
+            // before the first model call. A memory failure is logged and never stops the agent.
+            var store = new CodingAgents.Worker.Agents.AgentMemoryStore(_connection);
+            List<ChatMessage>? memory = null;
+            async Task<List<ChatMessage>> LoadMemory(CancellationToken token)
             {
-                client = new CodingAgents.Worker.Agents.PrependHistoryChatClient(client, memory);
+                if (memory != null) return memory;
+                try { memory = await store.LoadAsync(workspaceDir, name, token); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "[Memory] Could not load memory for {Role}; continuing without it.", name);
+                    memory = new List<ChatMessage>();
+                }
+                return memory;
             }
-            client = new CodingAgents.Worker.Agents.HistoryCaptureChatClient(client, captured => 
+
+            client = new CodingAgents.Worker.Agents.PrependHistoryChatClient(client, LoadMemory);
+            client = new CodingAgents.Worker.Agents.HistoryCaptureChatClient(client, async (captured, token) =>
             {
-                CodingAgents.Worker.Agents.AgentMemoryManager.Overwrite(workspaceDir, name, memory, captured);
+                try { await store.SaveAsync(workspaceDir, name, await LoadMemory(token), captured, token); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogWarning(ex, "[Memory] Could not save memory for {Role}.", name);
+                }
             });
         }
 
@@ -836,6 +913,8 @@ public class Worker : BackgroundService
 
         if (root is System.Net.Sockets.SocketException)
             return "NETWORK: the connection to the AI service or server was dropped. Details: " + root.Message;
+
+        if (ex is AgentHaltedException) return ex.Message;
 
         return "UNEXPECTED (" + ex.GetType().Name + "): " + ex.Message;
     }
@@ -1024,18 +1103,21 @@ public class Worker : BackgroundService
 
     // Runs an agent. The execution continues until the agent yields a final text result
     // (meaning it stops calling tools), or is aborted by the smart loop limits.
-    private async Task<string> RunAgentTextAsync(ChatClientAgent agent, string prompt, CancellationToken ct)
+    // All turns run in one session. Previously each retry called RunAsync without a
+    // session, which starts a brand-new conversation: the model was asked why its "previous
+    // response" was empty while no longer seeing the task at all.
+    private async Task<string> RunAgentTextAsync(ChatClientAgent agent, string prompt, CancellationToken ct, AgentSession? session = null)
     {
         if (string.IsNullOrWhiteSpace(prompt)) prompt = "(No text provided)";
-        var response = await agent.RunAsync(prompt, cancellationToken: ct);
+        session ??= await agent.CreateSessionAsync(ct);
+        var response = await agent.RunAsync(prompt, session, cancellationToken: ct);
         string text = response.Text ?? "";
 
         int emptyRetries = 0;
-        while (string.IsNullOrWhiteSpace(text) && emptyRetries < 3)
+        while (string.IsNullOrWhiteSpace(text) && emptyRetries < 2)
         {
             emptyRetries++;
-            // If the model yields an empty response, question it to try to get a valid response
-            response = await agent.RunAsync("Your previous response was completely empty. Why is that? Please provide a valid textual response to continue working, or explicitly state if you are stuck or have nothing to do.", cancellationToken: ct);
+            response = await agent.RunAsync("Your previous response was empty. Give your answer now as text, or state plainly that you are stuck and why.", session, cancellationToken: ct);
             text = response.Text ?? "";
         }
 
@@ -1083,10 +1165,206 @@ public class Worker : BackgroundService
         return (approved, text);
     }
 
+    /// <summary>
+    /// The Executor gets the reviewers' comments word for word next to the Engineer's
+    /// instruction. Before, it only got the Engineer's rewrite, which could drop items.
+    /// </summary>
+    internal static string WithReviewerComments(string engineerInstruction, string reviewerComments) =>
+        string.IsNullOrWhiteSpace(reviewerComments)
+            ? engineerInstruction
+            : $"{engineerInstruction}\n\n" +
+              "REVIEWER COMMENTS (verbatim). Every one of these must be resolved in the code; the reviewers will check each:\n" +
+              reviewerComments;
+
+    /// <summary>
+    /// From the second round on, a reviewer first checks its own previous comments one by one,
+    /// and may raise new issues only if they block the task, so the target stops moving.
+    /// </summary>
+    internal static string WithPreviousComments(string reviewPrompt, string previousComments) =>
+        string.IsNullOrWhiteSpace(previousComments)
+            ? reviewPrompt
+            : $"{reviewPrompt}\n\n" +
+              "YOUR COMMENTS FROM THE PREVIOUS ROUND:\n" + previousComments + "\n\n" +
+              "First check each of those comments against the current code and state for each: RESOLVED or NOT RESOLVED, with the evidence (file and line, or the build/test output). " +
+              "Approve (approved=true) if every comment is resolved and the build and tests pass. " +
+              "Raise a NEW issue only if it blocks the task (a build or test failure, a missing requirement, a real bug); do not add style or preference comments in this round.";
+
+    private static bool IsRealPlan(string? plan, string placeholder) =>
+        !string.IsNullOrWhiteSpace(plan) && plan != placeholder;
+
+    // Wording that names the step outright. A match is taken as certain (100%), so no model
+    // call is spent on it.
+    private static readonly (string Stage, Regex Pattern)[] ExplicitStagePatterns =
+    {
+        (WorkflowStartStage.Analyst,  new Regex(@"\b(start over|from scratch|re-?plan|redo the (plan|analysis)|(start|begin|restart) (from|with|at) (the )?(beginning|analys\w*|analyst))\b", RegexOptions.IgnoreCase)),
+        (WorkflowStartStage.Engineer, new Regex(@"\b(start|begin|restart|resume|continue|redo|go back|jump)\b.{0,25}\b(engineer\w*|engineering)\b", RegexOptions.IgnoreCase)),
+        (WorkflowStartStage.Executor, new Regex(@"\b(start|begin|restart|resume|continue|redo|go|jump)\b.{0,25}\b(execut\w*|implementation|implementing)\b|\bskip (the )?(plan\w*|analys\w*)\b", RegexOptions.IgnoreCase)),
+        (WorkflowStartStage.Review,   new Regex(@"\b(only|just)\b.{0,15}\breview\w*\b|\b(start|begin|restart|resume|go|jump)\b.{0,25}\breview\w*\b", RegexOptions.IgnoreCase)),
+    };
+
+    /// <summary>The step named outright in a follow-up ("start from the execution step"), or null.</summary>
+    internal static string? MatchExplicitStage(string followUp) =>
+        ExplicitStagePatterns.FirstOrDefault(p => p.Pattern.IsMatch(followUp)).Stage;
+
+    // Answers from the UI for a follow-up whose start step needs the user's confirmation.
+    private readonly ConcurrentDictionary<Guid, TaskCompletionSource<string>> _stageWaiters = new();
+
+    /// <summary>
+    /// Picks the step a follow-up starts from. An explicit pick from the UI is used as-is.
+    /// "Auto" uses explicit wording first, then asks the chat model; below the confidence
+    /// threshold, or when the guess needs a plan that doesn't exist, the user is asked.
+    /// Returns the step and the instruction to pass on (the follow-up text).
+    /// </summary>
+    private async Task<(string Stage, string Instruction)> ChooseFollowUpStageAsync(
+        Guid workflowId, string followUp, string requested, bool hasAnalyst, bool hasEngineer,
+        SystemSettings settings, List<ModelConfiguration> configs, CancellationToken ct)
+    {
+        string stage;
+        string instruction = followUp;
+
+        // Acknowledge at once, so the log shows the worker has the follow-up even while a
+        // slow model is still classifying it.
+        await _connection!.SendAsync("ReportWorkflowLog", workflowId, "System",
+            "📨 Worker received the follow-up. Choosing the step to start from...", ct);
+
+        if (Array.IndexOf(WorkflowStartStage.Explicit, requested) >= 0)
+        {
+            stage = requested;
+            await _connection!.SendAsync("ReportWorkflowLog", workflowId, "System", $"🧭 Starting the follow-up from the {stage} step (chosen by you).", ct);
+        }
+        else
+        {
+            int confidence;
+            string reason;
+            var match = ExplicitStagePatterns.FirstOrDefault(p => p.Pattern.IsMatch(followUp));
+            if (match.Stage != null)
+            {
+                (stage, confidence, reason) = (match.Stage, 100, $"the message says \"{match.Pattern.Match(followUp).Value}\"");
+            }
+            else
+            {
+                (stage, confidence, reason, instruction) = await DetectFollowUpStageWithModelAsync(followUp, hasAnalyst, hasEngineer, settings, configs, ct);
+            }
+
+            if (!PrerequisitesMet(stage, hasAnalyst, hasEngineer))
+            {
+                reason += $"; but there is no saved plan to start from the {stage} step";
+                confidence = 0;
+            }
+
+            if (confidence >= WorkflowStartStage.AutoConfidenceThreshold)
+            {
+                await _connection!.SendAsync("ReportWorkflowLog", workflowId, "System",
+                    $"🧭 Starting the follow-up from the {stage} step ({confidence}% sure: {reason}).", ct);
+            }
+            else
+            {
+                stage = await AskUserForStageAsync(workflowId, stage, confidence, reason, ct);
+                instruction = followUp;
+            }
+        }
+
+        // A step can only start if the plans before it exist; fall back to the earliest step that can.
+        if (!PrerequisitesMet(stage, hasAnalyst, hasEngineer))
+        {
+            string fallback = hasAnalyst ? WorkflowStartStage.Engineer : WorkflowStartStage.Analyst;
+            await _connection!.SendAsync("ReportWorkflowLog", workflowId, "System",
+                $"⚠️ Cannot start from the {stage} step: the plan it needs was never saved. Starting from the {fallback} step instead.", ct);
+            stage = fallback;
+        }
+
+        string reused = stage switch
+        {
+            WorkflowStartStage.Engineer => "reusing the saved Analyst plan",
+            WorkflowStartStage.Executor => "reusing the saved Analyst and Engineer plans",
+            WorkflowStartStage.Review => "reusing the saved plans and reviewing the current code first",
+            _ => "planning again from the start",
+        };
+        await _connection!.SendAsync("ReportWorkflowLog", workflowId, "System", $"▶️ Follow-up runs from the {stage} step, {reused}.", ct);
+        return (stage, string.IsNullOrWhiteSpace(instruction) ? followUp : instruction);
+    }
+
+    internal static bool PrerequisitesMet(string stage, bool hasAnalyst, bool hasEngineer) => stage switch
+    {
+        WorkflowStartStage.Analyst => true,
+        WorkflowStartStage.Engineer => hasAnalyst,
+        WorkflowStartStage.Executor or WorkflowStartStage.Review => hasAnalyst && hasEngineer,
+        _ => false,
+    };
+
+    /// <summary>One short model call that classifies the follow-up. Any failure means 0% (ask the user).</summary>
+    private async Task<(string Stage, int Confidence, string Reason, string Instruction)> DetectFollowUpStageWithModelAsync(
+        string followUp, bool hasAnalyst, bool hasEngineer, SystemSettings settings, List<ModelConfiguration> configs, CancellationToken ct)
+    {
+        const string system =
+            "You route a user's follow-up message for a software team pipeline: Analyst (writes requirements) -> Engineer (writes the implementation plan) -> Executor (writes code) -> Review (reviewers check the code).\n" +
+            "Pick the step the follow-up should START from:\n" +
+            "- Analyst: the goal or requirements change, or the user wants to start over.\n" +
+            "- Engineer: requirements stay; the technical approach or plan must change.\n" +
+            "- Executor: plans stay; the code must be written, continued, fixed or changed.\n" +
+            "- Review: nothing should be written; only check the existing code.\n" +
+            "Reply with ONLY this JSON, no other text: {\"stage\":\"Analyst|Engineer|Executor|Review\",\"confidence\":0-100,\"reason\":\"short reason\",\"instruction\":\"the follow-up with any wording about which step to start from removed\"}";
+
+        string user = $"Saved plans: Analyst plan {(hasAnalyst ? "exists" : "missing")}, Engineer plan {(hasEngineer ? "exists" : "missing")}.\nFollow-up message:\n{followUp}";
+
+        foreach (var modelSetting in new[] { settings.ChatModel, settings.EngineerModel }.Where(m => !string.IsNullOrWhiteSpace(m)).Distinct())
+        {
+            try
+            {
+                var client = await CreateChatClientAsync(modelSetting, configs, settings);
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromMinutes(3));
+                var response = await client.GetResponseAsync(
+                    new List<ChatMessage> { new(ChatRole.System, system), new(ChatRole.User, user) },
+                    cancellationToken: timeout.Token);
+
+                var jsonText = Regex.Match(response.Text ?? "", @"\{[\s\S]*\}").Value;
+                if (JsonNode.Parse(jsonText) is not JsonObject o) continue;
+
+                string stage = o["stage"]?.GetValue<string>() ?? "";
+                if (Array.IndexOf(WorkflowStartStage.Explicit, stage) < 0) continue;
+                int confidence = o["confidence"] is JsonValue cv && cv.TryGetValue<int>(out var c) ? Math.Clamp(c, 0, 100) : 0;
+                string reason = o["reason"]?.GetValue<string>() ?? "no reason given";
+                string instruction = o["instruction"]?.GetValue<string>() ?? followUp;
+                return (stage, confidence, reason, instruction);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[Workflow] Follow-up step detection failed with model '{Model}'", modelSetting);
+            }
+        }
+        return (WorkflowStartStage.Analyst, 0, "the model could not classify the message", followUp);
+    }
+
+    /// <summary>Shows the best guess in the UI and waits for the user to pick the step.</summary>
+    private async Task<string> AskUserForStageAsync(Guid workflowId, string guess, int confidence, string reason, CancellationToken ct)
+    {
+        var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _stageWaiters[workflowId] = tcs;
+        try
+        {
+            await _connection!.SendAsync("ReportWorkflowUpdate", workflowId, null, null, WorkflowStartStage.AwaitingConfirmationStatus, null, ct);
+            await _connection.SendAsync("ReportWorkflowLog", workflowId, "System",
+                $"{WorkflowStartStage.ConfirmationLogPrefix} Best guess: {guess} ({confidence}% sure, below {WorkflowStartStage.AutoConfidenceThreshold}%). Reason: {reason}. Pick the step to continue.", ct);
+
+            using var reg = ct.Register(() => tcs.TrySetCanceled());
+            string chosen = await tcs.Task;
+            await _connection.SendAsync("ReportWorkflowUpdate", workflowId, null, null, "Executing", null, ct);
+            await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", $"🧭 You chose to start from the {chosen} step.", ct);
+            return chosen;
+        }
+        finally
+        {
+            _stageWaiters.TryRemove(workflowId, out _);
+        }
+    }
+
     // Wraps a workflow run in its own cancellation source (linked to shutdown) so a user
     // Stop request can cancel this specific pipeline, and cleans it up when finished.
     private void StartWorkflowRun(Guid workflowId, string task, string workspacePath,
-                                 string existingAnalystPlan, string existingEngineerPlan, CancellationToken stoppingToken)
+                                 string existingAnalystPlan, string existingEngineerPlan, CancellationToken stoppingToken,
+                                 string followUp = "", string startStage = "")
     {
         // Cancel any prior in-flight run for the same workflow so a follow-up or re-dispatch
         // doesn't spawn a duplicate concurrent pipeline.
@@ -1101,7 +1379,7 @@ public class Worker : BackgroundService
         {
             try
             {
-                await RunWorkflowPipelineAsync(workflowId, task, workspacePath, existingAnalystPlan, existingEngineerPlan, cts.Token);
+                await RunWorkflowPipelineAsync(workflowId, task, workspacePath, existingAnalystPlan, existingEngineerPlan, cts.Token, followUp, startStage);
             }
             finally
             {
@@ -1115,9 +1393,12 @@ public class Worker : BackgroundService
     }
 
     private async Task RunWorkflowPipelineAsync(Guid workflowId, string originalTask, string workspacePath,
-                                               string existingAnalystPlan, string existingEngineerPlan, CancellationToken ct)
+                                               string existingAnalystPlan, string existingEngineerPlan, CancellationToken ct,
+                                               string followUp = "", string startStage = "")
     {
         if (_connection == null) return;
+        // Files written after this moment are what this run produced.
+        var runStartedUtc = DateTime.UtcNow;
         _logger.LogInformation("[Workflow] Received execution request for Workflow {Id}", workflowId);
         _runContext.Value = new RunContext(workflowId, true);
 
@@ -1171,6 +1452,37 @@ public class Worker : BackgroundService
         {
             var settings = await _connection.InvokeAsync<SystemSettings>("GetSettings", ct);
             var modelConfigs = await _connection.InvokeAsync<List<ModelConfiguration>>("GetModelConfigurations", ct);
+
+            // Follow-up: decide which step to start from, then keep the saved plans of the
+            // steps before it. The follow-up never replaces the original task; it is added.
+            string engineerExtra = "", executorExtra = "";
+            bool skipFirstExecution = false;
+            if (!string.IsNullOrWhiteSpace(followUp))
+            {
+                bool hasAnalyst = IsRealPlan(existingAnalystPlan, "No design plan generated.");
+                bool hasEngineer = IsRealPlan(existingEngineerPlan, "No optimized prompt generated.");
+
+                var (stage, instruction) = await ChooseFollowUpStageAsync(
+                    workflowId, followUp, startStage, hasAnalyst, hasEngineer, settings, modelConfigs, ct);
+
+                originalTask = $"{originalTask}\n\nFollow-up instruction from the user:\n{followUp}";
+                switch (stage)
+                {
+                    case WorkflowStartStage.Analyst:
+                        existingAnalystPlan = existingEngineerPlan = "";
+                        break;
+                    case WorkflowStartStage.Engineer:
+                        existingEngineerPlan = "";
+                        engineerExtra = instruction;
+                        break;
+                    case WorkflowStartStage.Executor:
+                        executorExtra = instruction;
+                        break;
+                    case WorkflowStartStage.Review:
+                        skipFirstExecution = true;
+                        break;
+                }
+            }
 
             // 1. Analyst Phase — now able to actually inspect the codebase.
             // A resumed workflow reuses the plan already stored in the database instead of
@@ -1234,7 +1546,10 @@ public class Worker : BackgroundService
 
             var engineerAgent = CreateAgent(engineerClientShared, engineerInstructions, "SoftwareEngineer",
                 engineerMayInspect ? ReadOnlyTools(MakeTools("Engineer")) : null, null, null, workspaceDir);
-            engineerPlan = await RunAgentTextAsync(engineerAgent, $"Technical requirements from the System Analyst:\n{analystPlan}", ct);
+            string engineerInput = $"Technical requirements from the System Analyst:\n{analystPlan}";
+            if (!string.IsNullOrWhiteSpace(engineerExtra))
+                engineerInput += $"\n\nAdditional instruction from the user (takes priority over the requirements above):\n{engineerExtra}";
+            engineerPlan = await RunAgentTextAsync(engineerAgent, engineerInput, ct);
             if (string.IsNullOrEmpty(engineerPlan)) engineerPlan = "No optimized prompt generated.";
 
             await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, "Executing", null);
@@ -1247,15 +1562,24 @@ public class Worker : BackgroundService
             // Everything the executor produced across all iterations, used to make sure a
             // workflow cannot report success without having built anything.
             var producedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            string currentInstruction = engineerPlan;
+            bool executedThisRun = false;
+            // The reviewers' latest unresolved comments, shown when the user must decide.
+            string openReviewComments = "";
+            // Each reviewer's comments from the previous round. Without them every round was a
+            // fresh review, so reviewers could raise different issues each time.
+            string previousDnComments = "", previousArchComments = "";
+            string currentInstruction = string.IsNullOrWhiteSpace(executorExtra)
+                ? engineerPlan
+                : $"{engineerPlan}\n\nAdditional instruction from the user (takes priority over the plan above):\n{executorExtra}";
 
             while (!isApproved)
             {
                 if (iteration >= settings.MaxReviewIterations)
                 {
-                    await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, "AwaitingRetryConfirmation", settings.DefaultExecutor);
+                    await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, "AwaitingRetryConfirmation", settings.DefaultExecutor);
                     await _connection.SendAsync("ReportWorkflowLog", workflowId, "System",
-                        "Reviewers still have comments after the maximum iterations. Waiting for your decision: retry, or accept the current version as-is.");
+                        "Reviewers still have comments after the maximum iterations. Waiting for your decision: retry, or accept the current version as-is." +
+                        (string.IsNullOrWhiteSpace(openReviewComments) ? "" : $"\n\nOpen review comments:\n{openReviewComments}"));
 
                     // RunContinuationsAsynchronously is essential. Without it the remainder of
                     // this pipeline resumes inline on the SignalR dispatch thread when the
@@ -1292,21 +1616,33 @@ public class Worker : BackgroundService
 
                 ct.ThrowIfCancellationRequested();
                 iteration++;
-                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, $"Applying Fixes (Iteration {iteration})", settings.DefaultExecutor);
+                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, $"Applying Fixes (Iteration {iteration})", settings.DefaultExecutor);
 
-                bool isBlocked = IsClaudeBlocked();
-                // Local models have no Anthropic rate limit, so only gate the API-backed mode.
-                if (isBlocked && settings.DefaultExecutor == "ClaudeCode")
+                // The Claude Code usage limit is checked only when this step is about to run
+                // Claude Code; other executors never touch Claude.
+                if (settings.DefaultExecutor == "ClaudeCode" && !skipFirstExecution
+                    && GetClaudeLimitResetUtc() is DateTime resetUtc)
                 {
-                    await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, "Queued", settings.DefaultExecutor);
-                    await _connection.SendAsync("ReportWorkflowLog", workflowId, "Queue", "⚠️ Rate limit active. Task has been queued and will run automatically when limits reset.");
+                    await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, "Queued", settings.DefaultExecutor);
+                    await _connection.SendAsync("ReportWorkflowLog", workflowId, "Queue",
+                        $"⚠️ Claude Code usage limit active until about {resetUtc.ToLocalTime():HH:mm}. The task is queued and resumes automatically then.");
+                    ResumeQueueAt(resetUtc);
                     return;
                 }
 
-                await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor", $"Starting Execution (Iteration {iteration})...");
-
                 // 3. Executor Runs the Instruction
                 IReadOnlyCollection<string> changedFiles = Array.Empty<string>();
+                if (skipFirstExecution)
+                {
+                    // Follow-up asked to review the current code only.
+                    skipFirstExecution = false;
+                    await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor",
+                        "Skipping execution for this pass: the follow-up asked to review the current code.");
+                }
+                else
+                {
+                executedThisRun = true;
+                await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor", $"Starting Execution (Iteration {iteration})...");
                 if (settings.DefaultExecutor == "ClaudeCode")
                 {
                     await RunClaudeCodeAsync(workflowId, currentInstruction, workspaceDir, ct);
@@ -1320,12 +1656,26 @@ public class Worker : BackgroundService
                 {
                     var execClient = await CreateChatClientAsync(settings.ExecutorModel, modelConfigs, settings);
                     changedFiles = await RunAntigravityAsync(workflowId, currentInstruction, execClient, workspaceDir, settings, ct);
+
+                    // Nothing on disk after the reminders: reviewing would only spend two more
+                    // long model runs on unchanged code, so stop here with the real reason.
+                    if (changedFiles.Count == 0)
+                    {
+                        await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, "Failed", settings.DefaultExecutor);
+                        await _connection.SendAsync("ReportWorkflowLog", workflowId, "Error",
+                            $"❌ Stopped: the Executor wrote no files in iteration {iteration}, even after 2 reminders. " +
+                            "Whatever its messages say, nothing was created on disk. The executor model is not calling the WriteFile/EditFile tools; " +
+                            "choose a different Executor model in Settings, or send a follow-up starting from the Executor step to try again.");
+                        return;
+                    }
                 }
                 foreach (var f in changedFiles) producedFiles.Add(f);
-                await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor", $"✅ Execution completed for Iteration {iteration}. Starting Code Review...");
+                await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor",
+                    $"✅ Execution completed for Iteration {iteration}. Files written: {(changedFiles.Count > 0 ? string.Join(", ", changedFiles.Take(20)) : "not reported by this executor")}. Starting Code Review...");
+                }
 
                 // 4. Code Review Phase — reviewers can now inspect the real changes.
-                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, $"Reviewing (Iteration {iteration})", settings.DefaultExecutor);
+                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, $"Reviewing (Iteration {iteration})", settings.DefaultExecutor);
 
                 string changeContext = changedFiles.Count > 0
                     ? (isNewProject
@@ -1334,7 +1684,9 @@ public class Worker : BackgroundService
                     : "The executor may have changed files in the workspace (exact list unavailable).";
                 string reviewPrompt =
                     $"{changeContext}\n\n" +
-                    "Inspect the ACTUAL current code using ListFiles, ReadFile, and SearchInFiles. You may run 'git diff' or 'dotnet build' via ExecuteCommand to verify. " +
+                    "Inspect the ACTUAL current code using ListFiles, ReadFile, and SearchInFiles. " +
+                    "You MUST verify it by running the build and the tests via ExecuteCommand (for .NET: 'dotnet build' then 'dotnet test'; use the project's own test command otherwise). " +
+                    "A build error or ANY failing test means approved=false: name the failing test and its error message in your summary. Do not approve code you have not built and tested. " +
                     $"Then review the changes for this task:\n{originalTask}\n\n" +
                     "When finished, call SubmitVerdict with your decision.";
 
@@ -1343,13 +1695,22 @@ public class Worker : BackgroundService
                 string dotNetInstructions = ReviewerAgents.DotNetInstructions;
 
                 var dnClient = await CreateChatClientAsync(settings.DotNetReviewerModel, modelConfigs, settings);
-                var (dnApproved, dnText) = await RunReviewerAsync(dnClient, dotNetInstructions, "DotNetReviewer", reviewTools, reviewPrompt, workspaceDir, ct);
+                var (dnApproved, dnText) = await RunReviewerAsync(dnClient, dotNetInstructions, "DotNetReviewer", reviewTools,
+                    WithPreviousComments(reviewPrompt, previousDnComments), workspaceDir, ct);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", $"DotNetReviewer ({(dnApproved ? "APPROVED" : "ISSUES")}):\n{dnText}");
 
                 string archInstructions = ReviewerAgents.ArchitectInstructions;
 
                 var archClient = await CreateChatClientAsync(settings.ArchitectReviewerModel, modelConfigs, settings);
-                var (archApproved, archText) = await RunReviewerAsync(archClient, archInstructions, "ArchitectureReviewer", reviewTools, reviewPrompt, workspaceDir, ct);
+                var (archApproved, archText) = await RunReviewerAsync(archClient, archInstructions, "ArchitectureReviewer", reviewTools,
+                    WithPreviousComments(reviewPrompt, previousArchComments), workspaceDir, ct);
+                previousDnComments = dnApproved ? "" : dnText;
+                previousArchComments = archApproved ? "" : archText;
+                openReviewComments = string.Join("\n\n", new[]
+                {
+                    dnApproved ? null : $".NET reviewer:\n{dnText}",
+                    archApproved ? null : $"Architect reviewer:\n{archText}",
+                }.Where(t => t != null));
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", $"ArchitectureReviewer ({(archApproved ? "APPROVED" : "ISSUES")}):\n{archText}");
 
                 if (dnApproved && archApproved)
@@ -1360,7 +1721,7 @@ public class Worker : BackgroundService
                 }
 
                 // 5. Validation Phase
-                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, $"Validating (Iteration {iteration})", settings.DefaultExecutor);
+                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, $"Validating (Iteration {iteration})", settings.DefaultExecutor);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "Engineer", "Software Engineer is validating the reported issues...");
 
                 string validationInstructions = SoftwareEngineerAgent.ValidationInstructions;
@@ -1398,40 +1759,45 @@ public class Worker : BackgroundService
                         await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", "Reviewers rejected the refusal. Forcing the Engineer to generate fix instructions...");
                         var forcedAgent = CreateAgent(engineerClientShared, SoftwareEngineerAgent.ForcedFixInstructions, SoftwareEngineerAgent.Name, null, settings, null, workspaceDir);
                         string forcedText = await RunAgentTextAsync(forcedAgent, $"Issues:\n{dnText}\n{archText}", ct);
-                        currentInstruction = string.IsNullOrEmpty(forcedText) ? "Fix the issues." : forcedText;
+                        currentInstruction = WithReviewerComments(string.IsNullOrEmpty(forcedText) ? "Fix the issues." : forcedText, openReviewComments);
                     }
                 }
                 else
                 {
-                    // VALID issues, the text itself is the new instruction
-                    currentInstruction = validationText;
+                    // VALID issues: the Engineer's instruction, plus the reviewers' own words so
+                    // nothing they asked for is lost in the Engineer's rewrite.
+                    currentInstruction = WithReviewerComments(validationText, openReviewComments);
                 }
             }
 
             // A workflow that built nothing has not succeeded, whatever the reviewers
             // concluded. Check the workspace itself, because the Claude Code executor
             // writes files without reporting them back to us.
-            int filesOnDisk = CountWorkspaceFiles(workspaceDir);
-            bool producedAnything = producedFiles.Count > 0 || filesOnDisk > 0;
+            // Only files written during this run count, and the agents' own .memory_*.json
+            // files never do. Before, those memory files alone made every run look productive.
+            int filesOnDisk = CountWorkspaceFiles(workspaceDir, runStartedUtc);
+            // A review-only follow-up that was approved without the Executor running changed
+            // nothing on purpose; that is not a failure.
+            bool reviewOnly = isApproved && !executedThisRun;
+            bool producedAnything = producedFiles.Count > 0 || filesOnDisk > 0 || reviewOnly;
 
             if (!isApproved)
             {
-                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, "Stalemate", settings.DefaultExecutor);
+                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, "Stalemate", settings.DefaultExecutor);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "System", $"⚠️ Workflow reached maximum iterations ({settings.MaxReviewIterations}) without consensus.");
             }
             else if (!producedAnything)
             {
-                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, "Failed", settings.DefaultExecutor);
+                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, "Failed", settings.DefaultExecutor);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "Error",
-                    "The review loop finished, but NO files were created and the working folder is empty, so the task was not carried out. " +
-                    "The executor model almost certainly replied with text instead of calling the WriteFile tool. " +
-                    "Choose an executor model that supports tool calling (for example a qwen2.5-coder or llama3.1 build).");
+                    "The review loop finished, but no file was written during this run (checked on disk), so the task was not carried out. " +
+                    "Agent messages that say files were created are not evidence; the folder is.");
             }
             else
             {
-                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, currentInstruction, "Completed", settings.DefaultExecutor);
+                await _connection.SendAsync("ReportWorkflowUpdate", workflowId, analystPlan, engineerPlan, "Completed", settings.DefaultExecutor);
                 await _connection.SendAsync("ReportWorkflowLog", workflowId, "System",
-                    $"✅ Workflow finished successfully. {(producedFiles.Count > 0 ? $"Files produced: {string.Join(", ", producedFiles.Take(20))}" : $"{filesOnDisk} file(s) present in the workspace.")}");
+                    $"✅ Workflow finished successfully. {(producedFiles.Count > 0 ? $"Files produced: {string.Join(", ", producedFiles.Take(20))}" : reviewOnly ? "Review-only follow-up: the current code was approved without changes." : $"{filesOnDisk} file(s) written during this run.")}");
             }
         }
         catch (OperationCanceledException)
@@ -1527,7 +1893,9 @@ public class Worker : BackgroundService
     }
 
     /// <summary>Counts real files in the workspace, ignoring build and VCS noise.</summary>
-    private static int CountWorkspaceFiles(string workspaceDir)
+    // Counts files written since the run started, ignoring build output and any dot-file or
+    // dot-folder (which includes the agents' own .memory_*.json files).
+    internal static int CountWorkspaceFiles(string workspaceDir, DateTime sinceUtc)
     {
         try
         {
@@ -1536,7 +1904,8 @@ public class Worker : BackgroundService
                 {
                     var rel = Path.GetRelativePath(workspaceDir, f);
                     var segments = rel.Split('/', (char)92);
-                    return !segments.Any(x => x is "bin" or "obj" or ".git" or ".vs" or "node_modules");
+                    if (segments.Any(x => x is "bin" or "obj" or "node_modules" || x.StartsWith("."))) return false;
+                    return File.GetLastWriteTimeUtc(f) >= sinceUtc;
                 });
         }
         catch { return 0; }
@@ -1689,11 +2058,20 @@ public class Worker : BackgroundService
         var instructions = ExecutorAgent.Instructions;
 
         var agent = CreateAgent(chatClient, instructions, "WorkspaceAgent", FullDevTools(tools), settings);
+        var session = await agent.CreateSessionAsync(ct);
+        // Files can also be written through ExecuteCommand (PowerShell, scripts, generators),
+        // which the file tools never see. The disk is the evidence: anything modified since
+        // this run started counts. Before, such changes were missed and the run was stopped.
+        var runStartedUtc = DateTime.UtcNow;
+        List<string> ChangedOnDisk() =>
+            ExistingFiles(tools.ChangedFiles, workspaceDir)
+                .Union(FilesModifiedSince(workspaceDir, runStartedUtc), StringComparer.OrdinalIgnoreCase)
+                .ToList();
 
-        string outputText = await RunAgentTextAsync(agent, prompt, ct);
+        string outputText = await RunAgentTextAsync(agent, prompt, ct, session);
         await _connection!.SendAsync("ReportWorkflowLog", workflowId, "Executor", string.IsNullOrEmpty(outputText) ? "No text output generated." : outputText);
 
-        var changed = tools.ChangedFiles.ToList();
+        var changed = ChangedOnDisk();
 
         // Some models describe the files in markdown instead of calling WriteFile. Rather
         // than produce nothing, salvage those blocks and write them to disk.
@@ -1702,21 +2080,75 @@ public class Worker : BackgroundService
             var salvaged = MaterializeFilesFromText(outputText, workspaceDir);
             if (salvaged.Count > 0)
             {
-                changed.AddRange(salvaged);
-                if (_connection != null)
-                {
-                    await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor",
-                        $"The model did not call WriteFile, but its answer contained {salvaged.Count} file(s), which have been written: {string.Join(", ", salvaged)}", ct);
-                }
+                changed.AddRange(ExistingFiles(salvaged, workspaceDir));
+                await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor",
+                    $"The model did not call WriteFile, but its answer contained {salvaged.Count} file(s), which have been written: {string.Join(", ", salvaged)}", ct);
             }
+        }
+
+        // The model's words are not evidence: only files that exist on disk count. A model
+        // that says "I created the files" without a successful WriteFile/EditFile call is
+        // told so, in the same conversation, and asked to actually do it.
+        const int maxReminders = 2;
+        for (int attempt = 1; changed.Count == 0 && attempt <= maxReminders; attempt++)
+        {
+            await _connection.SendAsync("ReportWorkflowLog", workflowId, "Error",
+                $"⚠️ The Executor finished, but no file was written: no WriteFile or EditFile call succeeded. Reminding it to use the tools (attempt {attempt}/{maxReminders}).", ct);
+
+            outputText = await RunAgentTextAsync(agent,
+                "No file was written. You have not called WriteFile or EditFile successfully, so nothing exists on disk, " +
+                "whatever your previous message said. Do the work now by calling WriteFile (new files) or EditFile (changes) " +
+                "for every file the plan requires. Do not describe files in text; only tool calls create files.",
+                ct, session);
+            await _connection.SendAsync("ReportWorkflowLog", workflowId, "Executor", string.IsNullOrEmpty(outputText) ? "No text output generated." : outputText);
+            changed = ChangedOnDisk();
         }
 
         return changed;
     }
 
-    private bool IsClaudeBlocked()
+    /// <summary>Workspace files modified since the given time (no build output or dot-files).</summary>
+    internal static List<string> FilesModifiedSince(string workspaceDir, DateTime sinceUtc)
     {
-        if (!File.Exists(_logPath)) return false;
+        try
+        {
+            return Directory.EnumerateFiles(workspaceDir, "*", SearchOption.AllDirectories)
+                .Where(f =>
+                {
+                    var rel = Path.GetRelativePath(workspaceDir, f);
+                    var segments = rel.Split('/', (char)92);
+                    return !segments.Any(x => x is "bin" or "obj" or "node_modules" || x.StartsWith("."))
+                        && File.GetLastWriteTimeUtc(f) >= sinceUtc;
+                })
+                .Select(f => Path.GetRelativePath(workspaceDir, f))
+                .ToList();
+        }
+        catch { return new List<string>(); }
+    }
+
+    /// <summary>Returns only the reported paths that really exist on disk.</summary>
+    internal static List<string> ExistingFiles(IEnumerable<string> reported, string workspaceDir)
+    {
+        var result = new List<string>();
+        foreach (var f in reported)
+        {
+            try
+            {
+                if (File.Exists(Path.GetFullPath(Path.Combine(workspaceDir, f)))) result.Add(f);
+            }
+            catch { /* invalid path: not a real file */ }
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Reads the Claude desktop app log for a usage-limit entry from the last 5 hours and
+    /// returns when it resets, or null if Claude Code is not limited. Called only right before
+    /// the ClaudeCode executor would run.
+    /// </summary>
+    private DateTime? GetClaudeLimitResetUtc()
+    {
+        if (!File.Exists(_logPath)) return null;
 
         try
         {
@@ -1744,35 +2176,33 @@ public class Worker : BackgroundService
                     TimeSpan elapsed = DateTime.UtcNow - utcTime;
                     if (elapsed.TotalHours is >= 0 and <= 5)
                     {
-                        return true;
+                        return utcTime.AddHours(5);
                     }
                 }
             }
         }
         catch {}
-        return false;
+        return null;
     }
 
-    private async Task RunRateLimitCheckAsync()
+    // One pending resume at most: a single wait for the known reset time, not a polling loop.
+    private int _resumeScheduled;
+
+    private void ResumeQueueAt(DateTime resetUtc)
     {
-        if (_connection == null || _connection.State != HubConnectionState.Connected) return;
-
-        bool isBlockedNow = IsClaudeBlocked();
-
-        if (isBlockedNow && !_wasBlocked)
+        if (Interlocked.Exchange(ref _resumeScheduled, 1) == 1) return;
+        _ = Task.Run(async () =>
         {
-            _wasBlocked = true;
-            _logger.LogWarning("RateLimit Transition: Claude Desktop is now BLOCKED!");
-            // Relay warning to server settings alerts if we want, or logs
-        }
-        else if (!isBlockedNow && _wasBlocked)
-        {
-            _wasBlocked = false;
-            _logger.LogInformation("RateLimit Transition: Claude Desktop is now AVAILABLE!");
-            
-            // Process queued tasks on the server
-            await _connection.InvokeAsync("ProcessQueue");
-        }
+            try
+            {
+                var wait = resetUtc - DateTime.UtcNow + TimeSpan.FromMinutes(1);
+                if (wait > TimeSpan.Zero) await Task.Delay(wait);
+                if (_connection?.State == HubConnectionState.Connected)
+                    await _connection.InvokeAsync("ProcessQueue");
+            }
+            catch (Exception ex) { _logger.LogWarning(ex, "Could not resume the queue after the Claude Code limit."); }
+            finally { Interlocked.Exchange(ref _resumeScheduled, 0); }
+        });
     }
 
 }
@@ -1819,7 +2249,8 @@ public sealed class ContextTrimmingChatClient : DelegatingChatClient
             {
                 case TextContent t: n += t.Text?.Length ?? 0; break;
                 case FunctionCallContent f: n += 64 + (f.Name?.Length ?? 0); break;
-                case FunctionResultContent r: n += (r.Result as string)?.Length ?? 64; break;
+                // Results can be non-strings (e.g. JsonElement); they were counted as 64 chars.
+                case FunctionResultContent r: n += r.Result?.ToString()?.Length ?? 0; break;
                 default: n += 32; break;
             }
         }
@@ -1828,6 +2259,8 @@ public sealed class ContextTrimmingChatClient : DelegatingChatClient
 
     // Only free text and tool output are shortened. Function-call arguments are never
     // touched, because cutting them would corrupt their JSON.
+    // Works on a copy made by Trim: replaced content objects are new instances, so the
+    // caller's messages (agent session, saved memory) are never altered.
     private static void TruncateMessage(ChatMessage m, int max)
     {
         for (int i = 0; i < m.Contents.Count; i++)
@@ -1837,19 +2270,97 @@ public sealed class ContextTrimmingChatClient : DelegatingChatClient
                 m.Contents[i] = new TextContent(s.Substring(0, max) +
                     $"\n... [{s.Length - max} characters trimmed to fit the context window] ...");
             }
-            else if (m.Contents[i] is FunctionResultContent r && r.Result is string rs && rs.Length > max)
+            else if (m.Contents[i] is FunctionResultContent r && r.Result?.ToString() is { } rs && rs.Length > max)
             {
-                r.Result = rs.Substring(0, max) +
-                    $"\n... [{rs.Length - max} characters trimmed to fit the context window] ...";
+                m.Contents[i] = new FunctionResultContent(r.CallId, rs.Substring(0, max) +
+                    $"\n... [{rs.Length - max} characters trimmed to fit the context window] ...");
             }
         }
     }
 
+    // How many of the newest tool results are sent in full; older ones become short notes.
+    private const int KeepRecentToolResults = 2;
+    private const int CompactThresholdChars = 800;
+
+    /// <summary>
+    /// Stops file contents travelling to the model again and again. The agent framework re-sends
+    /// the whole conversation on every tool-loop step, so without this each WriteFile call's
+    /// full file text and every old ReadFile/command result went back to the model each turn.
+    /// Files stay on disk: the path is the reference, and the model can read any part again.
+    /// Works on the copies made by Trim only.
+    /// </summary>
+    private static void CompactHistory(List<ChatMessage> messages)
+    {
+        var callNames = new Dictionary<string, string>();
+        foreach (var m in messages)
+            foreach (var c in m.Contents.OfType<FunctionCallContent>())
+                callNames[c.CallId] = c.Name;
+
+        // 1. Content already written by WriteFile/EditFile: keep the path, drop the text.
+        foreach (var m in messages)
+        {
+            for (int i = 0; i < m.Contents.Count; i++)
+            {
+                if (m.Contents[i] is not FunctionCallContent call || call.Arguments is null) continue;
+                if (call.Name is not ("WriteFile" or "EditFile")) continue;
+
+                var args = new Dictionary<string, object?>(call.Arguments);
+                bool changed = false;
+                foreach (var key in args.Keys.ToList())
+                {
+                    var text = args[key]?.ToString();
+                    if (key != "relativePath" && text is { Length: > CompactThresholdChars })
+                    {
+                        args[key] = $"[{text.Length:N0} characters, already applied to the file; use ReadFile to see the current content]";
+                        changed = true;
+                    }
+                }
+                if (changed) m.Contents[i] = new FunctionCallContent(call.CallId, call.Name, args);
+            }
+        }
+
+        // 2. Old tool results: only the newest few are sent in full.
+        var results = new List<(ChatMessage Msg, int Index)>();
+        foreach (var m in messages)
+            for (int i = 0; i < m.Contents.Count; i++)
+                if (m.Contents[i] is FunctionResultContent) results.Add((m, i));
+
+        for (int r = 0; r < results.Count - KeepRecentToolResults; r++)
+        {
+            var (msg, idx) = results[r];
+            var res = (FunctionResultContent)msg.Contents[idx];
+            var text = res.Result?.ToString() ?? "";
+            if (text.Length <= CompactThresholdChars) continue;
+            callNames.TryGetValue(res.CallId, out var tool);
+            msg.Contents[idx] = new FunctionResultContent(res.CallId,
+                $"[Earlier {tool ?? "tool"} result ({text.Length:N0} characters) removed to keep the context small. Call the tool again if you need it.]");
+        }
+    }
+
+    // Shallow copy with its own content list, so trimming and orphan removal below cannot
+    // change the original message objects. Previously the cut was written into the shared
+    // messages, and from there into the agents' saved memory files.
+    private static ChatMessage CopyMessage(ChatMessage m) =>
+        new(m.Role, new List<AIContent>(m.Contents))
+        {
+            AuthorName = m.AuthorName,
+            MessageId = m.MessageId,
+            AdditionalProperties = m.AdditionalProperties,
+        };
+
     private List<ChatMessage> Trim(IEnumerable<ChatMessage> source)
     {
-        var messages = source.ToList();
+        var messages = source.Select(CopyMessage).ToList();
+        CompactHistory(messages);
 
-        foreach (var m in messages) TruncateMessage(m, _maxMessageChars);
+        // The newest user message is the current task or plan (an Engineer plan is often
+        // 30-60k characters). Cutting it at the per-message cap (8000) dropped most of the
+        // plan before the Executor saw it, so it gets most of the total budget instead.
+        int lastUser = messages.FindLastIndex(m => m.Role == ChatRole.User);
+        for (int i = 0; i < messages.Count; i++)
+        {
+            TruncateMessage(messages[i], i == lastUser ? Math.Max(_maxMessageChars, _maxTotalChars * 3 / 4) : _maxMessageChars);
+        }
         if (messages.Sum(Size) <= _maxTotalChars) return messages;
 
         var systems = messages.Where(m => m.Role == ChatRole.System).ToList();
@@ -2424,7 +2935,7 @@ public class SmartLoopDetectionChatClient : DelegatingChatClient
                 _consecutiveErrors++;
                 if (_consecutiveErrors >= _maxConsecutiveErrors)
                 {
-                    throw new TaskCanceledException($"HALTED: The agent encountered {_maxConsecutiveErrors} errors in a row and was forcibly stopped.");
+                    throw new AgentHaltedException($"HALTED: The agent encountered {_maxConsecutiveErrors} errors in a row and was forcibly stopped.");
                 }
             }
             else
@@ -2447,7 +2958,7 @@ public class SmartLoopDetectionChatClient : DelegatingChatClient
                     _repeatCount++;
                     if (_repeatCount >= _maxRepeats)
                     {
-                        throw new TaskCanceledException($"HALTED: The agent called {toolCall.Name} with the exact same arguments {_maxRepeats} times in a row and was forcibly stopped.");
+                        throw new AgentHaltedException($"HALTED: The agent called {toolCall.Name} with the exact same arguments {_maxRepeats} times in a row and was forcibly stopped.");
                     }
                 }
                 else
@@ -2461,4 +2972,14 @@ public class SmartLoopDetectionChatClient : DelegatingChatClient
 
         return response;
     }
+}
+
+/// <summary>
+/// Raised when a safety guard stops an agent (repeated identical tool calls, too many errors
+/// in a row). Deliberately not an OperationCanceledException: that one was reported to the
+/// user as "Workflow cancelled by user", hiding the real reason.
+/// </summary>
+public sealed class AgentHaltedException : Exception
+{
+    public AgentHaltedException(string message) : base(message) { }
 }

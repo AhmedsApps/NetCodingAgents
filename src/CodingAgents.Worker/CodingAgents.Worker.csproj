@@ -21,4 +21,7 @@
     <ProjectReference Include="..\CodingAgents.Shared\CodingAgents.Shared.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="CodingAgents.Worker.Tests" />
+  </ItemGroup>
 </Project>

@@ -28,8 +28,12 @@ public class ChatHub : Hub
     // insert their own copy when the table is still empty.
     private static readonly SemaphoreSlim _settingsInitLock = new(1, 1);
 
-    public ChatHub(ChatDbContext dbContext, IOptions<AppSettings> settings, Services.WorkflowManager workflowManager, Services.WorkerRegistry workers, IWebHostEnvironment env, Services.PasswordService passwords, Services.TokenStore tokens, IConfiguration configuration)
+    // The only writer of workflow status; it saves and publishes every change.
+    private readonly Services.WorkflowStatusService _status;
+
+    public ChatHub(ChatDbContext dbContext, IOptions<AppSettings> settings, Services.WorkflowManager workflowManager, Services.WorkerRegistry workers, IWebHostEnvironment env, Services.PasswordService passwords, Services.TokenStore tokens, IConfiguration configuration, Services.WorkflowStatusService status)
     {
+        _status = status;
         _dbContext = dbContext;
         _settings = settings.Value;
         _workflowManager = workflowManager;
@@ -101,7 +105,7 @@ public class ChatHub : Hub
 
             // Recover any workflows this worker was running so they don't hang forever.
             var interrupted = _workers.ReleaseWorkflowsForConnection(Context.ConnectionId);
-            await _workflowManager.RequeueInterruptedWorkflowsAsync(interrupted);
+            _workflowManager.RequeueInterruptedWorkflowsAfterGrace(interrupted);
 
             // Let clients update their "agent online/offline" indicator live.
             await Clients.All.SendAsync("WorkerStatusChanged", _workers.IsAnyConnected);
@@ -447,31 +451,26 @@ public class ChatHub : Hub
 
     public async Task ReportWorkflowUpdate(Guid workflowId, string? analystPlan, string? engineerPlan, string status, string? targetTool)
     {
-        var workflow = await _dbContext.Workflows.FindAsync(workflowId);
-        if (workflow != null)
-        {
-            workflow.Status = status;
-            if (analystPlan != null) workflow.AnalystPlan = analystPlan;
-            if (engineerPlan != null) workflow.EngineerPlan = engineerPlan;
-            if (targetTool != null) workflow.TargetTool = targetTool;
-            if (status == "Executing" && workflow.ExecutedAt == null) workflow.ExecutedAt = DateTime.UtcNow;
-            await _dbContext.SaveChangesAsync();
-        }
+        // The worker is running this workflow; record that (e.g. after a reconnect).
+        if (!WorkflowStatuses.IsFinished(status) && status != WorkflowStatuses.Queued)
+            _workers.AssignWorkflow(workflowId, Context.ConnectionId);
+
+        await _status.SetAsync(workflowId, status, analystPlan, engineerPlan, targetTool);
 
         // Once a workflow settles or is handed back to the queue, the worker is no longer
         // running it, so drop ownership to avoid a stale disconnect re-queue later.
-        if (status is "Completed" or "Failed" or "Stalemate" or "Queued" or "Cancelled")
+        if (WorkflowStatuses.IsFinished(status) || status == WorkflowStatuses.Queued)
         {
             _workers.ReleaseWorkflow(workflowId);
         }
+    }
 
-        // Push the new state directly so the client (and its pipeline graph) updates in
-        // lockstep with the logs, instead of relying on a separate re-fetch round-trip.
-        if (workflow != null)
-        {
-            await BroadcastWorkflowStateAsync(workflow);
-        }
-        await Clients.All.SendAsync("ReceiveWorkflowUpdate");
+    // The worker tells the server which workflows it is still running after it (re)connects,
+    // so they are not re-queued or failed while it keeps working on them.
+    public Task ReportRunningWorkflows(List<Guid> workflowIds)
+    {
+        foreach (var id in workflowIds) _workers.AssignWorkflow(id, Context.ConnectionId);
+        return Task.CompletedTask;
     }
 
     public async Task ReportWorkflowLog(Guid workflowId, string stage, string message)
@@ -493,7 +492,6 @@ public class ChatHub : Hub
             Message = message,
             Timestamp = log.Timestamp
         });
-        await Clients.All.SendAsync("ReceiveWorkflowUpdate");
     }
 
     public async Task<SystemSettings> GetSettings()
@@ -509,6 +507,12 @@ public class ChatHub : Hub
         settings.EnableWhatsApp = newSettings.EnableWhatsApp;
         settings.EnableEmail = newSettings.EnableEmail;
         settings.MaxReviewIterations = newSettings.MaxReviewIterations;
+        // These five were shown and editable in Settings but never saved.
+        settings.MaxContextTokens = newSettings.MaxContextTokens;
+        settings.MaxRepeatedToolCalls = newSettings.MaxRepeatedToolCalls;
+        settings.CommandIdleTimeoutMinutes = newSettings.CommandIdleTimeoutMinutes;
+        settings.ReflectionTurnInterval = newSettings.ReflectionTurnInterval;
+        settings.MaxConsecutiveErrors = newSettings.MaxConsecutiveErrors;
         settings.AnalystModel = newSettings.AnalystModel;
         settings.EngineerModel = newSettings.EngineerModel;
         settings.ExecutorModel = newSettings.ExecutorModel;
@@ -526,21 +530,10 @@ public class ChatHub : Hub
 
     public async Task<List<WorkflowDto>> GetWorkflows()
     {
-        return await _dbContext.Workflows
+        var all = await _dbContext.Workflows.AsNoTracking()
             .OrderByDescending(w => w.CreatedAt)
-            .Select(w => new WorkflowDto
-            {
-                Id = w.Id,
-                OriginalTask = w.OriginalTask,
-                AnalystPlan = w.AnalystPlan,
-                EngineerPlan = w.EngineerPlan,
-                TargetTool = w.TargetTool,
-                Status = w.Status,
-                CreatedAt = w.CreatedAt,
-                ExecutedAt = w.ExecutedAt,
-                WorkspacePath = w.WorkspacePath
-            })
             .ToListAsync();
+        return all.Select(Services.WorkflowStatusService.ToDto).ToList();
     }
 
     public async Task<List<WorkflowLogDto>> GetWorkflowLogs(Guid workflowId)
@@ -569,17 +562,13 @@ public class ChatHub : Hub
         _dbContext.Workflows.Add(workflow);
         await _dbContext.SaveChangesAsync();
 
+        // Every client adds it to its list from this one event.
+        await _status.PublishAsync(workflow);
+
         // Start processing asynchronously in background
         _workflowManager.StartWorkflow(workflow.Id);
 
-        return new WorkflowDto
-        {
-            Id = workflow.Id,
-            OriginalTask = workflow.OriginalTask,
-            Status = workflow.Status,
-            CreatedAt = workflow.CreatedAt,
-            WorkspacePath = workflow.WorkspacePath
-        };
+        return Services.WorkflowStatusService.ToDto(workflow);
     }
 
     // Requests cancellation of a running workflow. The worker cancels the in-flight pipeline
@@ -592,14 +581,12 @@ public class ChatHub : Hub
             await Clients.Client(worker).SendAsync("CancelWorkflow", workflowId);
         }
 
-        var wf = await _dbContext.Workflows.FindAsync(workflowId);
-        if (wf != null && wf.Status is not ("Completed" or "Failed" or "Stalemate" or "Cancelled"))
+        var wf = await _dbContext.Workflows.AsNoTracking().FirstOrDefaultAsync(w => w.Id == workflowId);
+        if (wf != null && !WorkflowStatuses.IsFinished(wf.Status))
         {
-            wf.Status = string.IsNullOrEmpty(worker) ? "Cancelled" : "Cancelling";
-            await _dbContext.SaveChangesAsync();
+            await _status.SetAsync(workflowId, string.IsNullOrEmpty(worker) ? WorkflowStatuses.Cancelled : WorkflowStatuses.Cancelling);
         }
         await ReportWorkflowLog(workflowId, "System", "🛑 Cancellation requested by user.");
-        await Clients.All.SendAsync("ReceiveWorkflowUpdate");
     }
 
     // The worker asks whether a long-running agent should keep going. Relayed to whoever is
@@ -608,16 +595,9 @@ public class ChatHub : Hub
     {
         if (isWorkflow)
         {
-            var wf = await _dbContext.Workflows.FindAsync(id);
-            if (wf != null)
-            {
-                wf.Status = "AwaitingRetryConfirmation";
-                await _dbContext.SaveChangesAsync();
-                await BroadcastWorkflowStateAsync(wf);
-            }
+            await _status.SetAsync(id, WorkflowStatuses.AwaitingRetryConfirmation);
         }
         await Clients.Group(id.ToString()).SendAsync("ContinuePrompt", id, isWorkflow, message);
-        await Clients.All.SendAsync("ReceiveWorkflowUpdate");
     }
 
     public async Task SubmitRetryDecision(Guid workflowId, bool retry)
@@ -633,8 +613,12 @@ public class ChatHub : Hub
 
     // Sends an additional instruction on the same workflow; the worker re-engages the team
     // in the same working folder.
-    public async Task SendWorkflowFollowUp(Guid workflowId, string message)
+    // startStage: "Auto" (the worker reads the message) or the step to start from. The
+    // worker gets the original task and the saved plans, so earlier steps are not redone.
+    public async Task SendWorkflowFollowUp(Guid workflowId, string message, string startStage)
     {
+        if (!WorkflowStartStage.IsValid(startStage)) startStage = WorkflowStartStage.Auto;
+
         var worker = _workers.GetWorkerConnectionId();
         if (string.IsNullOrEmpty(worker))
         {
@@ -642,16 +626,51 @@ public class ChatHub : Hub
             return;
         }
 
-        var wf = await _dbContext.Workflows.FindAsync(workflowId);
+        var wf = await _status.SetAsync(workflowId, WorkflowStatuses.ChoosingStartStep);
         if (wf == null) return;
 
-        wf.Status = "Executing";
-        await _dbContext.SaveChangesAsync();
-
-        await ReportWorkflowLog(workflowId, "System", $"➕ Follow-up instruction from user:\n{message}");
+        // Stage "User": the UI shows it as the user's own message, not as a system line.
+        await ReportWorkflowLog(workflowId, "User",
+            startStage == WorkflowStartStage.Auto ? message : $"[Start from: {startStage}]\n{message}");
         _workers.AssignWorkflow(workflowId, worker);
-        await Clients.Client(worker).SendAsync("ExecuteWorkflowFollowUp", workflowId, message, wf.WorkspacePath);
-        await Clients.All.SendAsync("ReceiveWorkflowUpdate");
+        await Clients.Client(worker).SendAsync("ExecuteWorkflowFollowUp", workflowId, message, wf.WorkspacePath,
+            startStage, wf.OriginalTask, wf.AnalystPlan, wf.EngineerPlan);
+    }
+
+    // Agent memory is kept in the database, keyed by project folder and agent role. The worker
+    // loads it before an agent's first model call and saves it after each call.
+    public async Task<string> GetAgentMemory(string workspaceKey, string role)
+    {
+        var entry = await _dbContext.AgentMemories.AsNoTracking()
+            .FirstOrDefaultAsync(m => m.WorkspaceKey == workspaceKey && m.Role == role);
+        return entry?.MessagesJson ?? "[]";
+    }
+
+    public async Task SaveAgentMemory(string workspaceKey, string role, string messagesJson)
+    {
+        var entry = await _dbContext.AgentMemories
+            .FirstOrDefaultAsync(m => m.WorkspaceKey == workspaceKey && m.Role == role);
+        if (entry == null)
+        {
+            entry = new AgentMemoryEntry { WorkspaceKey = workspaceKey, Role = role };
+            _dbContext.AgentMemories.Add(entry);
+        }
+        entry.MessagesJson = messagesJson;
+        entry.UpdatedAt = DateTime.UtcNow;
+        await _dbContext.SaveChangesAsync();
+    }
+
+    // The user's answer when the worker was not sure which step a follow-up should start from.
+    public async Task SubmitStageDecision(Guid workflowId, string stage)
+    {
+        if (Array.IndexOf(WorkflowStartStage.Explicit, stage) < 0) return;
+        var worker = _workers.GetWorkerConnectionId();
+        if (string.IsNullOrEmpty(worker))
+        {
+            await ReportWorkflowLog(workflowId, "Error", "Cannot continue: the local PC agent worker is offline.");
+            return;
+        }
+        await Clients.Client(worker).SendAsync("OnStageDecision", workflowId, stage);
     }
 
     // The worker reports the actual folder it resolved to work in, so the UI can show it.
@@ -662,26 +681,8 @@ public class ChatHub : Hub
         {
             wf.WorkspacePath = path;
             await _dbContext.SaveChangesAsync();
-            await BroadcastWorkflowStateAsync(wf);
-            await Clients.All.SendAsync("ReceiveWorkflowUpdate");
+            await _status.PublishAsync(wf);
         }
-    }
-
-    // Pushes a workflow's current state to all clients so detail views update in place.
-    private Task BroadcastWorkflowStateAsync(TeamWorkflow wf)
-    {
-        return Clients.All.SendAsync("ReceiveWorkflowState", new WorkflowDto
-        {
-            Id = wf.Id,
-            OriginalTask = wf.OriginalTask,
-            AnalystPlan = wf.AnalystPlan,
-            EngineerPlan = wf.EngineerPlan,
-            TargetTool = wf.TargetTool,
-            Status = wf.Status,
-            CreatedAt = wf.CreatedAt,
-            ExecutedAt = wf.ExecutedAt,
-            WorkspacePath = wf.WorkspacePath
-        });
     }
 
     // ---- Agent memory -------------------------------------------------------------

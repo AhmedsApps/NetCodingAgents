@@ -2,6 +2,7 @@
 @using System.IO
 @implements IAsyncDisposable
 @inject NavigationManager NavigationManager
+@inject IJSRuntime JS
 
 @if (!_authenticated)
 {
@@ -310,25 +311,17 @@ else
                         else
                         {
                             <div class="workflow-details-container">
-                                <div class="workflow-header-panel">
+                                <!-- Sticky top: current step, status, and the agent pipeline showing which agent is working. -->
+                                <div class="workflow-sticky-top">
+                                <div class="workflow-header-panel workflow-status-bar">
                                     <button class="mobile-back-btn" @onclick='() => _mobileShowWorkflowDetail = false'>
                                         ⬅ Tasks
                                     </button>
-                                    <h2>Task Details</h2>
-                                    @if (_selectedWorkflow.Status == "AwaitingRetryConfirmation")
-                                    {
-                                        <span class="workflow-status-badge header-badge awaitingretryconfirmation" style="background: #e2a000; color: #fff; margin-right: 10px;">Reviewers still have comments</span>
-                                        <button class="btn btn-primary" style="padding: 5px 10px; font-size: 0.85em; margin-right: 5px;"
-                                                title="Let the team keep working through the reviewers' comments for @(_dbSettings?.MaxReviewIterations ?? 3) more iterations"
-                                                @onclick="() => SubmitRetryDecision(true)">🔄 Retry (@(_dbSettings?.MaxReviewIterations ?? 3) more)</button>
-                                        <button class="btn btn-secondary" style="padding: 5px 10px; font-size: 0.85em;"
-                                                title="Finish now and keep the current code, waiving the remaining review comments"
-                                                @onclick="() => SubmitRetryDecision(false)">✅ Accept current version</button>
-                                    }
-                                    else
-                                    {
-                                        <span class="workflow-status-badge header-badge @_selectedWorkflow.Status.ToLower()">@_selectedWorkflow.Status</span>
-                                    }
+                                    <div class="status-bar-step">
+                                        <span class="status-bar-label">Now:</span>
+                                        <span class="status-bar-value">@_selectedWorkflow.CurrentStep</span>
+                                    </div>
+                                    <span class="workflow-status-badge header-badge @_selectedWorkflow.Status.ToLower().Replace(' ', '-').Replace("(", "").Replace(")", "")">@_selectedWorkflow.Status</span>
                                     @if (IsWorkflowRunning(_selectedWorkflow.Status))
                                     {
                                         <button class="stop-workflow-btn" @onclick="() => CancelWorkflow(_selectedWorkflow.Id)"
@@ -338,10 +331,37 @@ else
                                     }
                                 </div>
 
-                                @if (!string.IsNullOrEmpty(_selectedWorkflow.WorkspacePath))
+                                @if (_selectedWorkflow.Status == WorkflowStatuses.AwaitingRetryConfirmation)
                                 {
-                                    <div class="workflow-workspace-readout" title="Working directory">
-                                        📁 <code>@_selectedWorkflow.WorkspacePath</code>
+                                    <div class="confirm-card" role="alertdialog" aria-label="Your decision is needed">
+                                        <div class="confirm-title">✋ Your decision is needed</div>
+                                        <div class="confirm-question">The reviewers still have comments after the maximum number of fix rounds. Keep fixing, or accept the code as it is now?</div>
+                                        @if (OpenReviewComments() is { Length: > 0 } comments)
+                                        {
+                                            <pre class="confirm-details">@comments</pre>
+                                        }
+                                        <div class="confirm-actions">
+                                            <button class="confirm-primary" @onclick="() => SubmitRetryDecision(true)">🔄 Keep fixing (@(_dbSettings?.MaxReviewIterations ?? 3) more rounds)</button>
+                                            <button class="confirm-secondary" @onclick="() => SubmitRetryDecision(false)">✅ Accept as it is</button>
+                                        </div>
+                                    </div>
+                                }
+                                else if (_selectedWorkflow.Status == WorkflowStartStage.AwaitingConfirmationStatus)
+                                {
+                                    var guess = StageGuessFromLogs();
+                                    <div class="confirm-card" role="alertdialog" aria-label="Your decision is needed">
+                                        <div class="confirm-title">✋ Your decision is needed</div>
+                                        <div class="confirm-question">@(StageConfirmationText())</div>
+                                        <div class="confirm-actions">
+                                            @foreach (var s in WorkflowStartStage.Explicit)
+                                            {
+                                                var stageName = s;
+                                                <button class="@(stageName == guess ? "confirm-primary" : "confirm-secondary")"
+                                                        @onclick="() => SubmitStageDecision(stageName)">
+                                                    @(stageName == guess ? $"✓ Start from {stageName}" : $"Start from {stageName}")
+                                                </button>
+                                            }
+                                        </div>
                                     </div>
                                 }
 
@@ -382,6 +402,15 @@ else
                                     </div>
                                 </div>
 
+                                </div>
+
+                                @if (!string.IsNullOrEmpty(_selectedWorkflow.WorkspacePath))
+                                {
+                                    <div class="workflow-workspace-readout" title="Working directory">
+                                        📁 <code>@_selectedWorkflow.WorkspacePath</code>
+                                    </div>
+                                }
+
                                 <div class="workflow-grid">
                                     <!-- User Original Request -->
                                     <div class="workflow-card-item">
@@ -421,8 +450,18 @@ else
                                 </div>
 
                                 <div class="workflow-followup-box">
+                                    <label class="form-label" style="margin-bottom: 4px;">
+                                        Start from:
+                                        <select class="model-dropdown-select" style="width: auto; display: inline-block; margin-left: 6px;" @bind="_followUpStage">
+                                            <option value="@WorkflowStartStage.Auto">Auto (detect from my message)</option>
+                                            <option value="@WorkflowStartStage.Analyst">Analyst (plan from scratch)</option>
+                                            <option value="@WorkflowStartStage.Engineer" disabled="@(string.IsNullOrWhiteSpace(_selectedWorkflow.AnalystPlan))">Engineer (keep Analyst plan)</option>
+                                            <option value="@WorkflowStartStage.Executor" disabled="@(string.IsNullOrWhiteSpace(_selectedWorkflow.EngineerPlan))">Executor (keep both plans)</option>
+                                            <option value="@WorkflowStartStage.Review" disabled="@(string.IsNullOrWhiteSpace(_selectedWorkflow.EngineerPlan))">Review (check current code only)</option>
+                                        </select>
+                                    </label>
                                     <textarea class="workflow-input"
-                                              placeholder="Send a follow-up on this task (re-engages the team in the same folder)..."
+                                              placeholder="Send a follow-up on this task, e.g. &quot;start from the execution step and use async methods&quot;..."
                                               maxlength="@MaxInputChars"
                                               @bind="_followUpInput"
                                               disabled="@(_hubConnection?.State != HubConnectionState.Connected)"></textarea>
@@ -444,7 +483,7 @@ else
                         <div class="logs-header">
                             <h3>📋 Execution Progress Logs</h3>
                         </div>
-                        <div class="logs-feed">
+                        <div class="logs-feed" @ref="_workflowLogsFeed">
                             @if (!_workflowLogs.Any())
                             {
                                 <div class="no-logs">Waiting for workflow to start executing...</div>
@@ -455,10 +494,10 @@ else
                                 {
                                     <div class="log-item @log.Stage.ToLower()">
                                         <div class="log-meta">
-                                            <span class="log-tag">@log.Stage</span>
+                                            <span class="log-tag">@(log.Stage == "User" ? "You" : log.Stage)</span>
                                             <span class="log-time">@log.Timestamp.ToLocalTime().ToString("HH:mm:ss")</span>
                                         </div>
-                                        <pre class="log-content">@log.Message</pre>
+                                        <div class="log-content">@FormatLogMessage(log.Message)</div>
                                     </div>
                                 }
                             }
@@ -518,7 +557,7 @@ else
                             <div class="form-group">
                                 <label class="form-label">Direct Chat Agent Model</label>
                                 <span class="form-help">Select which configured model the direct chat service should use.</span>
-                                <select class="model-dropdown-select" @bind="_activeModel">
+                                <select class="model-dropdown-select" @bind="_dbSettings.ChatModel">
                                     <option value="">-- Select Model --</option>
                                     @foreach (var config in _modelConfigs)
                                     {
@@ -823,10 +862,17 @@ else
     private List<WorkflowDto>? _workflows;
     private List<WorkflowLogDto> _workflowLogs = new();
     private Guid _selectedWorkflowId = Guid.Empty;
-    private WorkflowDto? _selectedWorkflow;
+    // The open task is always the entry in _workflows, which is updated only from the server's
+    // single "ReceiveWorkflowState" event, so the list and the details can never disagree.
+    private WorkflowDto? _selectedWorkflow => _workflows?.FirstOrDefault(w => w.Id == _selectedWorkflowId);
+    private ElementReference _workflowLogsFeed;
+    private IJSObjectReference? _jsModule;
+    private bool _scrollLogs;
+    private bool _forceScrollLogs;
     private string _workflowInput = string.Empty;
     private string _workflowWorkspace = string.Empty;
     private string _followUpInput = string.Empty;
+    private string _followUpStage = WorkflowStartStage.Auto;
 
     // Settings Fields
     private SystemSettings? _dbSettings;
@@ -872,13 +918,27 @@ else
 
     // Local Model Configuration Fields
     private List<string> _localModels = new();
-    private string _activeModel = string.Empty;
     private bool _loadingModels = false;
     private string _modelLoadError = string.Empty;
 
     // Mobile View Toggle States
     private bool _mobileShowChat = false;
     private bool _mobileShowWorkflowDetail = false;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        if (!_scrollLogs || _selectedWorkflowId == Guid.Empty) return;
+        bool force = _forceScrollLogs;
+        _scrollLogs = _forceScrollLogs = false;
+        try
+        {
+            _jsModule ??= await JS.InvokeAsync<IJSObjectReference>("import", "./_content/CodingAgents.Client/chatInterop.js");
+            await _jsModule.InvokeVoidAsync("trackPinned", _workflowLogsFeed);
+            await _jsModule.InvokeVoidAsync("scrollToEndIfPinned", _workflowLogsFeed, force);
+        }
+        catch (JSDisconnectedException) { }
+        catch (InvalidOperationException) { } // prerendering: no JS yet
+    }
 
     protected override async Task OnInitializedAsync()
     {
@@ -1007,31 +1067,17 @@ else
             if (dto.WorkflowId == _selectedWorkflowId)
             {
                 _workflowLogs.Add(dto);
+                _scrollLogs = true;
                 InvokeAsync(StateHasChanged);
             }
         });
 
-        // Direct state push: updates the open task detail and its pipeline graph in place,
-        // in lockstep with the log feed, without a re-fetch round-trip.
+        // The one source of workflow state: every status change on the server arrives here
+        // with the whole workflow. List, details, graph and status bar all read from it.
         _hubConnection.On<WorkflowDto>("ReceiveWorkflowState", (dto) =>
         {
-            if (_workflows != null)
-            {
-                var idx = _workflows.FindIndex(w => w.Id == dto.Id);
-                if (idx >= 0) _workflows[idx] = dto;
-            }
-            if (dto.Id == _selectedWorkflowId)
-            {
-                _selectedWorkflow = dto;
-            }
+            UpsertWorkflow(dto);
             InvokeAsync(StateHasChanged);
-        });
-
-        _hubConnection.On("ReceiveWorkflowUpdate", async () =>
-        {
-            // Detail + graph are kept current by ReceiveWorkflowState; here we only refresh
-            // the list so newly created or removed workflows appear.
-            await LoadWorkflows();
         });
 
         try
@@ -1374,6 +1420,18 @@ else
         }
     }
 
+    private void UpsertWorkflow(WorkflowDto dto)
+    {
+        _workflows ??= new List<WorkflowDto>();
+        var idx = _workflows.FindIndex(w => w.Id == dto.Id);
+        if (idx >= 0) _workflows[idx] = dto;
+        else
+        {
+            _workflows.Add(dto);
+            _workflows.Sort((a, b) => b.CreatedAt.CompareTo(a.CreatedAt));
+        }
+    }
+
     private async Task SelectWorkflow(Guid workflowId)
     {
         if (_selectedWorkflowId != Guid.Empty && _hubConnection != null)
@@ -1383,16 +1441,15 @@ else
 
         _selectedWorkflowId = workflowId;
         _workflowLogs.Clear();
-        _selectedWorkflow = null;
         _mobileShowWorkflowDetail = true;
         await InvokeAsync(StateHasChanged);
 
         if (_hubConnection != null)
         {
             await _hubConnection.InvokeAsync("JoinSession", workflowId.ToString());
-            var list = await _hubConnection.InvokeAsync<List<WorkflowDto>>("GetWorkflows");
-            _selectedWorkflow = list.FirstOrDefault(w => w.Id == workflowId);
+            if (_selectedWorkflow == null) await LoadWorkflows();
             _workflowLogs = await _hubConnection.InvokeAsync<List<WorkflowLogDto>>("GetWorkflowLogs", workflowId);
+            _scrollLogs = _forceScrollLogs = true;
             await InvokeAsync(StateHasChanged);
         }
     }
@@ -1411,7 +1468,7 @@ else
         try
         {
             var created = await _hubConnection.InvokeAsync<WorkflowDto>("SubmitWorkflow", task, workspace);
-            await LoadWorkflows();
+            UpsertWorkflow(created);
             await SelectWorkflow(created.Id);
         }
         catch (Exception ex)
@@ -1420,8 +1477,7 @@ else
         }
     }
 
-    private static bool IsWorkflowRunning(string status)
-        => status is not ("Completed" or "Failed" or "Stalemate" or "Cancelled");
+    private static bool IsWorkflowRunning(string status) => !WorkflowStatuses.IsFinished(status);
 
     private async Task CancelWorkflow(Guid workflowId)
     {
@@ -1454,8 +1510,46 @@ else
         var message = _followUpInput;
         _followUpInput = string.Empty;
         await InvokeAsync(StateHasChanged);
-        try { await _hubConnection.InvokeAsync("SendWorkflowFollowUp", workflowId, message); }
+        var stage = _followUpStage;
+        _followUpStage = WorkflowStartStage.Auto;
+        try { await _hubConnection.InvokeAsync("SendWorkflowFollowUp", workflowId, message, stage); }
         catch (Exception ex) { Console.WriteLine($"Error sending follow-up: {ex.Message}"); }
+    }
+
+    private async Task SubmitStageDecision(string stage)
+    {
+        if (_hubConnection == null || _selectedWorkflowId == Guid.Empty) return;
+        try { await _hubConnection.InvokeAsync("SubmitStageDecision", _selectedWorkflowId, stage); }
+        catch (Exception ex) { Console.WriteLine($"Error submitting stage decision: {ex.Message}"); }
+    }
+
+    // The worker writes its best guess into the log line that starts with ConfirmationLogPrefix.
+    private string? LatestStageConfirmationLog() =>
+        _workflowLogs.LastOrDefault(l => l.Message.StartsWith(WorkflowStartStage.ConfirmationLogPrefix))?.Message;
+
+    private string StageConfirmationText() =>
+        LatestStageConfirmationLog() ?? "Which step should the follow-up start from?";
+
+    private const string OpenCommentsMarker = "Open review comments:";
+
+    private string OpenReviewComments()
+    {
+        var line = _workflowLogs.LastOrDefault(l => l.Message.StartsWith("Reviewers still have comments"))?.Message ?? "";
+        int i = line.IndexOf(OpenCommentsMarker, StringComparison.Ordinal);
+        if (i >= 0) return line[(i + OpenCommentsMarker.Length)..].Trim();
+
+        // Fallback (e.g. a worker without that message): the reviewers' own latest verdicts.
+        // Only each reviewer's latest verdict, and only if that verdict was ISSUES.
+        var parts = new[] { "DotNetReviewer (", "ArchitectureReviewer (" }
+            .Select(prefix => _workflowLogs.LastOrDefault(l => l.Message.StartsWith(prefix) && !l.Message.Contains(" on Refusal"))?.Message)
+            .Where(m => m != null && m.Contains("(ISSUES)"));
+        return string.Join("\n\n", parts!);
+    }
+
+    private string? StageGuessFromLogs()
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(LatestStageConfirmationLog() ?? "", @"Best guess: (\w+)");
+        return m.Success ? m.Groups[1].Value : null;
     }
 
     // Agent pipeline graph — derives the active stage from the workflow's status and
@@ -1472,6 +1566,9 @@ else
         if (status == "Failed" || status == "Stalemate") return (PipelineStage.Complete, true, false);
         if (status == "AwaitingRetryConfirmation") return (PipelineStage.Review, false, false);
         if (status == "Pending" || status == "Queued") return (PipelineStage.Task, false, false);
+        if (status == WorkflowStatuses.ChoosingStartStep || status == WorkflowStartStage.AwaitingConfirmationStatus)
+            return (PipelineStage.Task, false, false);
+        if (status == WorkflowStatuses.Cancelling || status == WorkflowStatuses.Cancelled) return (PipelineStage.Complete, true, false);
 
         // In progress: use produced plans to know how far we've got, then the status
         // string to pinpoint the current loop phase.
@@ -1538,12 +1635,9 @@ else
         {
             try
             {
+                // ChatModel is part of the settings now, like every other model choice, so the
+                // dropdown shows the saved value (it used a separate, never-loaded variable before).
                 await _hubConnection.InvokeAsync<SystemSettings>("SaveSettings", _dbSettings);
-
-                if (!string.IsNullOrEmpty(_activeModel) && _activeModel != "Error retrieving model" && _activeModel != "No active worker connected" && !_activeModel.StartsWith("Error loading models"))
-                {
-                    await _hubConnection.InvokeAsync("SaveActiveModel", _activeModel);
-                }
 
                 _settingsMessage = "Settings and local model saved successfully!";
             }
@@ -1616,6 +1710,50 @@ else
         return string.IsNullOrEmpty(_artifactToken) ? url : $"{url}?t={_artifactToken}";
     }
 
+    // Code is collapsed behind a "+" so messages stay short; click to open. Input is already
+    // HTML-encoded by the callers.
+    private static string CodeFold(string label, string encodedCode)
+    {
+        int lines = encodedCode.TrimEnd('\n').Split('\n').Length;
+        string title = string.IsNullOrWhiteSpace(label) ? "code" : label;
+        return $"<details class=\"code-fold\"><summary>{title} · {lines} line{(lines == 1 ? "" : "s")}</summary>" +
+               $"<pre class=\"code-block\"><code>{encodedCode}</code></pre></details>";
+    }
+
+    private const int LogFoldLines = 12;
+
+    // Log entries: fenced code is collapsed; long tool or command output (file contents,
+    // build logs) shows its first line and folds the rest.
+    private static MarkupString FormatLogMessage(string message)
+    {
+        if (string.IsNullOrEmpty(message)) return new MarkupString();
+        var encoded = System.Net.WebUtility.HtmlEncode(message);
+        var sb = new System.Text.StringBuilder();
+
+        if (encoded.Contains("```"))
+        {
+            var parts = encoded.Split("```");
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (i % 2 == 0) { sb.Append($"<pre class=\"log-text\">{parts[i]}</pre>"); continue; }
+                var block = parts[i];
+                int nl = block.IndexOf('\n');
+                sb.Append(nl < 0 ? CodeFold("code", block) : CodeFold(block[..nl].Trim(), block[(nl + 1)..]));
+            }
+            return new MarkupString(sb.ToString());
+        }
+
+        var allLines = encoded.Split('\n');
+        if (allLines.Length > LogFoldLines)
+        {
+            sb.Append($"<pre class=\"log-text\">{allLines[0]}</pre>");
+            sb.Append(CodeFold("output", string.Join("\n", allLines.Skip(1))));
+            return new MarkupString(sb.ToString());
+        }
+
+        return new MarkupString($"<pre class=\"log-text\">{encoded}</pre>");
+    }
+
     private MarkupString FormatMarkdown(string text)
     {
         if (string.IsNullOrEmpty(text)) return new MarkupString();
@@ -1638,7 +1776,7 @@ else
                     lang = blockContent.Substring(0, firstLineBreak).Trim();
                     code = blockContent.Substring(firstLineBreak + 1);
                 }
-                sb.Append($"<pre class=\"code-block\"><div class=\"code-header\">{lang}</div><code>{code}</code></pre>");
+                sb.Append(CodeFold(lang, code));
             }
             else // Normal text paragraph
             {
@@ -1678,6 +1816,10 @@ else
 
     public async ValueTask DisposeAsync()
     {
+        if (_jsModule != null)
+        {
+            try { await _jsModule.DisposeAsync(); } catch (JSDisconnectedException) { }
+        }
         if (_hubConnection != null)
         {
             if (_selectedSessionId != Guid.Empty)

@@ -21,7 +21,17 @@ public class WorkspaceTools
 
     // Guard rails to keep tool output from flooding the model's context window.
     private const int MaxCommandOutputChars = 20000;
-    private const int MaxSearchMatches = 200;
+    private const int MaxSearchMatches = 60;
+    // Longest search-result line sent to the model (minified/JSON lines can be 100k+ chars).
+    private const int MaxSearchLineChars = 200;
+    // Tool output up to this size is returned whole; anything bigger is stored here and the
+    // model gets a short preview plus a reference it can page through with ReadReference.
+    private const int InlineOutputChars = 6000;
+    private const int DefaultReadLines = 200;
+
+    private readonly Dictionary<string, string> _references = new();
+    private static readonly Regex LineNumberPrefix = new(@"(?m)^\d+: ", RegexOptions.Compiled);
+    private int _nextReference = 1;
 
     private static readonly string[] ImageExtensions = { ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp" };
 
@@ -88,6 +98,15 @@ public class WorkspaceTools
         try
         {
             fullPath = Path.GetFullPath(Path.Combine(_workspaceDir, path));
+
+            // Agent memory files are internal. A reviewer reading them pulled 519k characters
+            // into its own memory and overflowed the model's context.
+            if (CodingAgents.Worker.Agents.AgentMemoryManager.IsMemoryFile(fullPath))
+            {
+                error = $"Error: '{path}' is an internal agent memory file, not part of the project. Ignore it.";
+                return false;
+            }
+
             error = string.Empty;
             return true;
         }
@@ -103,7 +122,8 @@ public class WorkspaceTools
     private static bool IsIgnored(string relativePath)
     {
         var segments = relativePath.Split('/', '\\');
-        return segments.Any(s => s is "bin" or "obj" or ".git" or ".vs" or "node_modules" or "packages");
+        return segments.Any(s => s is "bin" or "obj" or ".git" or ".vs" or "node_modules" or "packages")
+            || CodingAgents.Worker.Agents.AgentMemoryManager.IsMemoryFile(relativePath);
     }
 
     [Description("Lists all files in the workspace directory (excluding bin, obj, and .git folders).")]
@@ -126,7 +146,7 @@ public class WorkspaceTools
             }
             string result = sb.ToString();
             OnProgress?.Invoke("ToolOutput", $"Found {result.Split('\n').Length - 2} files.");
-            return result;
+            return ToReference("file list", result, keepTail: false);
         }
         catch (Exception ex)
         {
@@ -136,8 +156,11 @@ public class WorkspaceTools
         }
     }
 
-    [Description("Reads the contents of a file. Accepts a workspace-relative path or an absolute path anywhere on the machine.")]
-    public string ReadFile([Description("Path to the file: relative to the workspace, or an absolute path anywhere on the machine.")] string relativePath)
+    [Description("Reads part of a file with line numbers (200 lines by default). Accepts a workspace-relative path or an absolute path anywhere on the machine. For big files, read only the range you need, or use SearchInFiles first.")]
+    public string ReadFile(
+        [Description("Path to the file: relative to the workspace, or an absolute path anywhere on the machine.")] string relativePath,
+        [Description("First line to return (1-based). Defaults to 1.")] int startLine = 1,
+        [Description("How many lines to return (max 500). Defaults to 200. Read only the part you need.")] int maxLines = DefaultReadLines)
     {
         OnProgress?.Invoke("ToolCall", $"Reading file '{relativePath}'...");
         try
@@ -155,9 +178,34 @@ public class WorkspaceTools
                 return err;
             }
 
-            string content = File.ReadAllText(fullPath);
-            OnProgress?.Invoke("ToolOutput", $"Successfully read '{relativePath}' ({content.Length} characters).");
-            return content;
+            var lines = File.ReadAllLines(fullPath);
+            int first = Math.Max(1, startLine);
+            int count = maxLines <= 0 ? DefaultReadLines : Math.Min(maxLines, 500);
+            if (lines.Length == 0)
+            {
+                OnProgress?.Invoke("ToolOutput", $"'{relativePath}' is empty.");
+                return $"'{relativePath}' is empty.";
+            }
+            if (first > lines.Length)
+            {
+                string err = $"Error: '{relativePath}' has only {lines.Length} lines; startLine {first} is past the end.";
+                OnProgress?.Invoke("Error", err);
+                return err;
+            }
+            int last = Math.Min(lines.Length, first + count - 1);
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"{relativePath}: lines {first}-{last} of {lines.Length} (the \"N: \" line numbers are not part of the file)");
+            for (int i = first - 1; i < last; i++)
+            {
+                var line = lines[i].Length > 2000 ? lines[i].Substring(0, 2000) + " ...[line cut]" : lines[i];
+                sb.Append(i + 1).Append(": ").AppendLine(line);
+            }
+            if (last < lines.Length)
+                sb.AppendLine($"... {lines.Length - last} more lines. Call ReadFile(\"{relativePath}\", startLine: {last + 1}) to continue, or SearchInFiles to find a specific part.");
+
+            OnProgress?.Invoke("ToolOutput", $"Read '{relativePath}' lines {first}-{last} of {lines.Length}.");
+            return sb.ToString();
         }
         catch (Exception ex)
         {
@@ -292,9 +340,10 @@ public class WorkspaceTools
                 sb.AppendLine("=== Error ===");
                 sb.AppendLine(stdErr);
             }
-            string result = Truncate(sb.ToString(), MaxCommandOutputChars);
-            OnProgress?.Invoke("CommandOutput", result);
-            return result;
+            string full = Truncate(sb.ToString(), MaxCommandOutputChars * 10);
+            OnProgress?.Invoke("CommandOutput", Truncate(full, MaxCommandOutputChars));
+            // Build and test output is long and the useful part (errors, summary) is at the end.
+            return ToReference("command output", full, keepTail: true);
         }
         catch (Exception ex)
         {
@@ -302,6 +351,47 @@ public class WorkspaceTools
             OnProgress?.Invoke("Error", err);
             return err;
         }
+    }
+
+    /// <summary>
+    /// Returns small output as-is. Large output is kept here (never sent whole to the model):
+    /// the model gets a preview plus a reference id it can page through with ReadReference.
+    /// </summary>
+    private string ToReference(string kind, string text, bool keepTail)
+    {
+        if (text.Length <= InlineOutputChars) return text;
+
+        string id = $"R{_nextReference++}";
+        _references[id] = text;
+        int lineCount = text.Split('\n').Length;
+        const int previewChars = 2500;
+        string preview = keepTail
+            ? "...\n" + text.Substring(text.Length - previewChars)
+            : text.Substring(0, previewChars) + "\n...";
+        return $"[{kind}: {text.Length:N0} characters, {lineCount:N0} lines. Showing the {(keepTail ? "last" : "first")} {previewChars:N0} characters. " +
+               $"Full text is stored as reference {id}: call ReadReference(\"{id}\", startLine, maxLines) to read other parts.]\n{preview}";
+    }
+
+    [Description("Reads part of a large tool output that was stored as a reference (e.g. R1) instead of being shown in full.")]
+    public string ReadReference(
+        [Description("The reference id, e.g. R1.")] string referenceId,
+        [Description("First line to return (1-based).")] int startLine = 1,
+        [Description("How many lines to return (max 300).")] int maxLines = 150)
+    {
+        OnProgress?.Invoke("ToolCall", $"Reading reference {referenceId} from line {startLine}...");
+        if (!_references.TryGetValue(referenceId.Trim(), out var text))
+            return $"Error: no reference '{referenceId}'. References only exist during this run; run the tool again.";
+
+        var lines = text.Split('\n');
+        int first = Math.Clamp(startLine, 1, lines.Length);
+        int last = Math.Min(lines.Length, first + Math.Clamp(maxLines, 1, 300) - 1);
+        var sb = new StringBuilder($"{referenceId}: lines {first}-{last} of {lines.Length}\n");
+        for (int i = first - 1; i < last; i++)
+        {
+            var line = lines[i].TrimEnd('\r');
+            sb.AppendLine(line.Length > 2000 ? line.Substring(0, 2000) + " ...[line cut]" : line);
+        }
+        return sb.ToString();
     }
 
     private static string Truncate(string text, int maxChars)
@@ -364,7 +454,9 @@ public class WorkspaceTools
 
                     if (!isMatch) continue;
 
-                    sb.AppendLine($"{rel}:{i + 1}: {lines[i].Trim()}");
+                    var hit = lines[i].Trim();
+                    if (hit.Length > MaxSearchLineChars) hit = hit.Substring(0, MaxSearchLineChars) + " ...[line cut]";
+                    sb.AppendLine($"{rel}:{i + 1}: {hit}");
                     if (++matchCount >= MaxSearchMatches)
                     {
                         truncated = true;
@@ -423,7 +515,38 @@ public class WorkspaceTools
             }
 
             string content = File.ReadAllText(fullPath);
+
+            // Match regardless of line endings: the file may use CRLF, LF, or a mix, while the
+            // model sends whichever it likes, so an exact match could fail and the agent fell back
+            // to editing through shell commands. Try the text as sent, then as CRLF, then as LF,
+            // and apply the same line endings to the replacement.
             int occurrences = CountOccurrences(content, find);
+            if (occurrences == 0)
+            {
+                string lf = find.Replace("\r\n", "\n");
+                foreach (var (f, r) in new[]
+                {
+                    (lf.Replace("\n", "\r\n"), replace.Replace("\r\n", "\n").Replace("\n", "\r\n")),
+                    (lf, replace.Replace("\r\n", "\n")),
+                })
+                {
+                    int n = CountOccurrences(content, f);
+                    if (n > 0) { find = f; replace = r; occurrences = n; break; }
+                }
+            }
+
+            // The model may copy lines from ReadFile output including its "12: " line-number
+            // prefixes, which are not part of the file. Retry without them.
+            if (occurrences == 0 && LineNumberPrefix.IsMatch(find))
+            {
+                var strippedFind = LineNumberPrefix.Replace(find, "");
+                if (CountOccurrences(content, strippedFind) > 0)
+                {
+                    find = strippedFind;
+                    replace = LineNumberPrefix.Replace(replace, "");
+                    occurrences = CountOccurrences(content, find);
+                }
+            }
 
             if (occurrences == 0)
             {

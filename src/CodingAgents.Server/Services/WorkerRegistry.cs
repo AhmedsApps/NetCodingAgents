@@ -35,6 +35,10 @@ public class WorkerRegistry
     /// <summary>Records that the given worker connection is now running the workflow.</summary>
     public void AssignWorkflow(Guid workflowId, string connectionId) => _workflowOwners[workflowId] = connectionId;
 
+    /// <summary>True if a currently connected worker is running the workflow.</summary>
+    public bool IsOwnedByConnectedWorker(Guid workflowId) =>
+        _workflowOwners.TryGetValue(workflowId, out var conn) && _workers.ContainsKey(conn);
+
     /// <summary>Clears ownership for a workflow once it settles or is handed off.</summary>
     public void ReleaseWorkflow(Guid workflowId) => _workflowOwners.TryRemove(workflowId, out _);
 

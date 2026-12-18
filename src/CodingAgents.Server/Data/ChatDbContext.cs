@@ -18,10 +18,18 @@ public class ChatDbContext : DbContext
     public DbSet<AppCredential> AppCredentials => Set<AppCredential>();
     public DbSet<MemoryFact> MemoryFacts => Set<MemoryFact>();
     public DbSet<MessageEmbedding> MessageEmbeddings => Set<MessageEmbedding>();
+    public DbSet<AgentMemoryEntry> AgentMemories => Set<AgentMemoryEntry>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
+
+        modelBuilder.Entity<AgentMemoryEntry>(e =>
+        {
+            e.Property(m => m.WorkspaceKey).HasMaxLength(400);
+            e.Property(m => m.Role).HasMaxLength(100);
+            e.HasIndex(m => new { m.WorkspaceKey, m.Role }).IsUnique();
+        });
 
         modelBuilder.Entity<ConversationSession>()
             .HasMany(s => s.Messages)
